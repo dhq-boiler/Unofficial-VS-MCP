@@ -8,7 +8,7 @@ namespace VsMcp.Shared
     {
         /// <summary>
         /// Maps tool names to their category.
-        /// This is the authoritative source; GeneralTools.ToolCategories mirrors this for get_help.
+        /// Shared by proxy filtering and get_help.
         /// </summary>
         public static readonly Dictionary<string, string> ToolToCategory = new Dictionary<string, string>
         {
@@ -49,6 +49,14 @@ namespace VsMcp.Shared
             { "debug_restart", "Debugger" },
             { "debug_attach", "Debugger" },
             { "debug_break", "Debugger" },
+            { "debug_wait_for_event", "Debugger" },
+            { "debug_exception_snapshot", "Debugger" },
+            { "debug_watchdog_start", "Debugger" },
+            { "debug_watchdog_stop", "Debugger" },
+            { "debug_watchdog_status", "Debugger" },
+            { "debug_get_incidents", "Debugger" },
+            { "debug_get_incident", "Debugger" },
+            { "debug_diagnose_hang", "Debugger" },
             { "debug_continue", "Debugger" },
             { "debug_step", "Debugger" },
             { "debug_get_callstack", "Debugger" },
@@ -98,6 +106,13 @@ namespace VsMcp.Shared
             { "error_list_get", "Output" },
             { "output_clear", "Output" },
             // UI Automation
+            { "computer_open", "UI" },
+            { "computer_observe", "UI" },
+            { "computer_act", "UI" },
+            { "computer_diff", "UI" },
+            { "computer_wait", "UI" },
+            { "computer_status", "UI" },
+            { "computer_close", "UI" },
             { "ui_capture_window", "UI" },
             { "ui_capture_region", "UI" },
             { "ui_snapshot", "UI" },

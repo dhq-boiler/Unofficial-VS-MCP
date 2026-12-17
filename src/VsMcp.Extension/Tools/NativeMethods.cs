@@ -36,6 +36,7 @@ internal static class NativeMethods
     internal struct INPUTUNION
     {
         [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public MOUSEINPUT mi;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -53,13 +54,33 @@ internal static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags)
     [DllImport("user32.dll")]
 internal static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")]
-internal static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")]
 internal static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")]
 internal static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")]
-internal static extern bool BlockInput(bool fBlockIt);
+    internal static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    internal static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")]
+    internal static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+    [DllImport("user32.dll")]
+    internal static extern short GetAsyncKeyState(int key);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GUITHREADINFO
+    {
+        public int size, flags;
+        public IntPtr active, focus, capture, menuOwner, moveSize, caret;
+        public RECT caretRect;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MOUSEINPUT
+    {
+        public int dx, dy;
+        public uint mouseData, dwFlags, time;
+        public IntPtr extraInfo;
+    }
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
 internal static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
@@ -70,8 +91,6 @@ internal static extern IntPtr WindowFromPoint(POINT Point);
 internal static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
     [DllImport("user32.dll", SetLastError = true)]
 internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-    [DllImport("user32.dll")]
-internal static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")]
 internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
     [DllImport("user32.dll")]
@@ -103,7 +122,7 @@ internal static extern uint MapVirtualKey(uint uCode, uint uMapType);
     // DPI awareness context (Per-Monitor v2)
     internal static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (IntPtr)(-4);
 
-    // mouse_event flags
+    // SendInput mouse flags
     internal const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     internal const uint MOUSEEVENTF_LEFTUP = 0x0004;
     internal const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;

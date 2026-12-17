@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net8.0;net48</TargetFrameworks>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/VsMcp.Shared/DebugEventMonitor.cs" Link="DebugEventMonitor.cs" />
+    <Compile Include="../../src/VsMcp.Shared/WindowHangDetector.cs" Link="WindowHangDetector.cs" />
+    <Compile Include="../../src/VsMcp.Extension/Tools/WindowProbe.cs" Link="WindowProbe.cs" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+</Project>

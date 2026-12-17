@@ -12,14 +12,8 @@ using VsMcp.Shared.Protocol;
 
 namespace VsMcp.Extension.Tools
 {
-    public static class DebuggerTools
+    public static partial class DebuggerTools
     {
-        // Root the DebuggerEvents COM event sink in a static field. Classic pitfall:
-        // if we don't hold this reference, GC collects the sink and OnEnterDesignMode
-        // never fires again. Primed lazily on first stop/restart via
-        // EnsureDebuggerEventsRooted().
-        private static EnvDTE.DebuggerEvents _debuggerEvents;
-
         // Win32 imports for the debug_start visible-window anchor (Phase 2).
         private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
@@ -41,17 +35,19 @@ namespace VsMcp.Extension.Tools
 
         public static void Register(McpToolRegistry registry, VsServiceAccessor accessor)
         {
+            RegisterDebugEvents(registry, accessor);
+            RegisterWatchdog(registry, accessor);
             registry.Register(
                 new McpToolDefinition(
                     "debug_start",
-                    "F5: start the startup project WITH the debugger attached (breakpoints hit, exceptions break into VS). Use this when the user wants to debug. For run-without-debugging (Ctrl+F5), use debug_start_without_debugging.",
+                    "F5: start the startup project WITH the debugger attached (breakpoints hit, exceptions break into VS). Use this when the user wants to debug. For run-without-debugging (Ctrl+F5), use debug_start_without_debugging. Visual Studio or the debuggee may activate on launch or break.",
                     SchemaBuilder.Empty()),
                 args => DebugStartAsync(accessor));
 
             registry.Register(
                 new McpToolDefinition(
                     "debug_start_without_debugging",
-                    "Ctrl+F5: run the startup project WITHOUT the debugger attached (breakpoints are ignored, exceptions do not break into VS). Use this when the user wants to just run the app. For debugging (F5) with breakpoints, use debug_start.",
+                    "Ctrl+F5: run the startup project WITHOUT the debugger attached (breakpoints are ignored, exceptions do not break into VS). Use this when the user wants to just run the app. For debugging (F5) with breakpoints, use debug_start. Visual Studio or the debuggee may activate on launch or break.",
                     SchemaBuilder.Empty()),
                 args => DebugStartWithoutDebuggingAsync(accessor));
 
@@ -65,14 +61,14 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "debug_restart",
-                    "Restart debugging the current session",
+                    "Restart debugging the current session. Visual Studio or the debuggee may activate on launch or break.",
                     SchemaBuilder.Empty()),
                 args => DebugRestartAsync(accessor));
 
             registry.Register(
                 new McpToolDefinition(
                     "debug_attach",
-                    "Attach the debugger to a running process by name or PID",
+                    "Attach the debugger to a running process by name or PID. Visual Studio or the debuggee may activate on launch or break.",
                     SchemaBuilder.Create()
                         .AddString("processName", "Name of the process to attach to (e.g. 'myapp')")
                         .AddInteger("processId", "PID of the process to attach to")
@@ -82,21 +78,21 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "debug_break",
-                    "Break (pause) the debugger at the current execution point",
+                    "Break (pause) the debugger at the current execution point. Visual Studio or the debuggee may activate on launch or break.",
                     SchemaBuilder.Empty()),
                 args => DebugBreakAsync(accessor));
 
             registry.Register(
                 new McpToolDefinition(
                     "debug_continue",
-                    "Continue (resume) execution after a breakpoint or break",
+                    "Continue (resume) execution after a breakpoint or break. Visual Studio or the debuggee may activate on launch or break.",
                     SchemaBuilder.Empty()),
                 args => DebugContinueAsync(accessor));
 
             registry.Register(
                 new McpToolDefinition(
                     "debug_step",
-                    "Step through code. direction: over (F10), into (F11), or out (Shift+F11)",
+                    "Step through code. direction: over (F10), into (F11), or out (Shift+F11). Visual Studio or the debuggee may activate on launch or break.",
                     SchemaBuilder.Create()
                         .AddEnum("direction", "Step direction", new[] { "over", "into", "out" }, required: true)
                         .Build()),
@@ -112,7 +108,7 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "debug_get_locals",
-                    "Get the local variables in the current stack frame",
+                    "Read locals without changing the selected thread or frame. If needed, return a managed frame with locals and its location",
                     SchemaBuilder.Empty()),
                 args => DebugGetLocalsAsync(accessor));
 
@@ -133,7 +129,7 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "debug_evaluate",
-                    "Read-only evaluate an expression in the current debug context — no side effects (no assignments, no method calls that mutate state). Must be in break mode. Use this to inspect variable values. For expressions WITH side effects (assignments, mutating method calls) use immediate_execute. To persist an expression that re-evaluates across breaks, use watch_add.",
+                    "Evaluate an expression in the selected debug frame. Use inspection expressions only; property and method evaluation can execute debuggee code. Must be in break mode. Use this to inspect variable values. For expressions WITH side effects (assignments, mutating method calls) use immediate_execute. To persist an expression that re-evaluates across breaks, use watch_add.",
                     SchemaBuilder.Create()
                         .AddString("expression", "The expression to evaluate", required: true)
                         .Build()),
@@ -195,192 +191,124 @@ namespace VsMcp.Extension.Tools
             return found;
         }
 
-        /// <summary>
-        /// Launch the debugger via the given UI-thread action and hold a scoped
-        /// foreground lock through the entire launch lifetime:
-        ///   Phase 1: fire the launch, then wait for OnEnterRunMode with a cap
-        ///            (short tail + release on cancel / non-debuggable target).
-        ///   Phase 2: EnumWindows-poll for the first visible top-level window
-        ///            owned by any debuggee process, up to the window-wait cap.
-        ///            Covers cold-start WPF apps that can take 4-8 s to appear.
-        ///   Phase 3: tail to absorb WPF's second-wave activation (~700 ms after
-        ///            initial WM_ACTIVATEAPP — splash-to-main swap, first render).
-        /// </summary>
-        private static async Task StartDebuggerWithFgLockAsync(
-            VsServiceAccessor accessor, DTE2 dte, IntPtr vsHwnd,
-            Action<DTE2> launchAction)
+        private static void RunDebugCommand(Action command)
         {
-            using (FocusGuard.AcquireBuildLock(vsHwnd))
+            FocusGuard.RunDebugCommand(command, _observationEvents != null);
+        }
+
+        private static async Task<bool> StartDebuggerAsync(VsServiceAccessor accessor, DTE2 dte)
+        {
+            var run = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void NotifyStart(TaskCompletionSource<bool> signal)
             {
-                var runTcs = new TaskCompletionSource<bool>();
-                var designTcs = new TaskCompletionSource<bool>();
-                _dispDebuggerEvents_OnEnterRunModeEventHandler runHandler =
-                    reason => runTcs.TrySetResult(true);
-                _dispDebuggerEvents_OnEnterDesignModeEventHandler designHandler =
-                    reason => designTcs.TrySetResult(true);
-
-                // Subscribe BEFORE firing the launch so the event cannot be missed.
-                try { if (_debuggerEvents != null) _debuggerEvents.OnEnterRunMode += runHandler; } catch { }
-                try { if (_debuggerEvents != null) _debuggerEvents.OnEnterDesignMode += designHandler; } catch { }
-
-                try
-                {
-                    await accessor.RunOnUIThreadAsync(() => launchAction(dte));
-
-                    // Phase 1: wait for RunMode entry.
-                    var phase1 = await Task.WhenAny(
-                        runTcs.Task,
-                        designTcs.Task,
-                        Task.Delay(FocusGuard.DebugStartLaunchWaitDuration));
-                    if (phase1 != runTcs.Task)
-                    {
-                        // Launch failed / user cancelled / non-debuggable target
-                        // (e.g. Debug.StartWithoutDebugging does not fire debugger
-                        // events at all). Short tail then release.
-                        await Task.Delay(1000);
-                        return;
-                    }
-
-                    // Phase 2: EnumWindows-poll for the first visible top-level
-                    // window owned by any debuggee process.
-                    var pids = await accessor.RunOnUIThreadAsync(() => GetDebuggedProcessIds(dte));
-                    var deadline = DateTime.UtcNow + FocusGuard.DebugStartWindowWaitDuration;
-                    while (DateTime.UtcNow < deadline)
-                    {
-                        if (designTcs.Task.IsCompleted) break;      // user cancel / crash
-                        if (AllExited(pids)) break;                 // console immediate exit
-                        if (AnyVisibleTopLevelWindow(pids)) break;  // anchor
-                        try { await Task.Delay(200); } catch { break; }
-                    }
-
-                    // Phase 3: tail for WPF second-wave activation.
-                    await Task.Delay(FocusGuard.DebugStartTailDuration);
-                }
-                finally
-                {
-                    try { if (_debuggerEvents != null) _debuggerEvents.OnEnterRunMode -= runHandler; } catch { }
-                    try { if (_debuggerEvents != null) _debuggerEvents.OnEnterDesignMode -= designHandler; } catch { }
-                }
+                if (!run.Task.IsCompleted && !stopped.Task.IsCompleted) StartWatchdog(accessor, dte);
+                signal.TrySetResult(true);
             }
+            _dispDebuggerEvents_OnEnterRunModeEventHandler onRun = reason => NotifyStart(run);
+            _dispDebuggerEvents_OnEnterBreakModeEventHandler onBreak =
+                (dbgEventReason reason, ref dbgExecutionAction action) => NotifyStart(stopped);
+            // A short-lived program can finish before its first window appears.
+            _dispDebuggerEvents_OnEnterDesignModeEventHandler onEnd = reason => stopped.TrySetResult(run.Task.IsCompleted);
+            DebuggerEvents events = null;
+            try
+            {
+                await accessor.RunOnUIThreadAsync(() =>
+                {
+                    StartObserving(dte);
+                    events = dte.Events.DebuggerEvents;
+                    events.OnEnterRunMode += onRun;
+                    events.OnEnterBreakMode += onBreak;
+                    events.OnEnterDesignMode += onEnd;
+                    RunDebugCommand(() => dte.Solution.SolutionBuild.Debug());
+                });
+                await Task.WhenAny(run.Task, stopped.Task, Task.Delay(TimeSpan.FromSeconds(10)));
+                if (stopped.Task.IsCompleted) return await stopped.Task;
+                if (!run.Task.IsCompleted)
+                    return await accessor.RunOnUIThreadAsync(() =>
+                    {
+                        if (dte.Debugger.CurrentMode == dbgDebugMode.dbgDesignMode) return false;
+                        if (!run.Task.IsCompleted && !stopped.Task.IsCompleted) StartWatchdog(accessor, dte);
+                        return true;
+                    });
+
+                var pids = await accessor.RunOnUIThreadAsync(() => GetDebuggedProcessIds(dte));
+                return await WaitForDebuggeeWindowAsync(pids, stopped);
+            }
+            finally
+            {
+                await accessor.RunOnUIThreadAsync(() =>
+                {
+                    if (events == null) return;
+                    try { events.OnEnterRunMode -= onRun; } catch (COMException) { }
+                    try { events.OnEnterBreakMode -= onBreak; } catch (COMException) { }
+                    try { events.OnEnterDesignMode -= onEnd; } catch (COMException) { }
+                    if (dte.Debugger.CurrentMode == dbgDebugMode.dbgDesignMode) FocusGuard.Release();
+                });
+            }
+        }
+
+        private static async Task<bool> WaitForDebuggeeWindowAsync(HashSet<uint> pids, TaskCompletionSource<bool> stopped)
+        {
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            while (!stopped.Task.IsCompleted && elapsed.Elapsed < TimeSpan.FromSeconds(20))
+            {
+                if (AllExited(pids)) return true;
+                if (AnyVisibleTopLevelWindow(pids)) break;
+                await Task.WhenAny(stopped.Task, Task.Delay(200));
+            }
+            return !stopped.Task.IsCompleted || await stopped.Task;
         }
 
         private static async Task<McpToolResult> DebugStartAsync(VsServiceAccessor accessor)
         {
-            var (dte, vsHwnd) = await accessor.RunOnUIThreadAsync(() =>
-            {
-                var d = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-                EnsureDebuggerEventsRooted(d);
-                return (d, VsWindowHelper.TryGetMainWindowHandle(d));
-            });
-
-            await StartDebuggerWithFgLockAsync(accessor, dte, vsHwnd,
-                d => d.Solution.SolutionBuild.Debug());
-            return McpToolResult.Success("Debugging started");
+            var dte = await accessor.GetDteAsync();
+            return await StartDebuggerAsync(accessor, dte)
+                ? McpToolResult.Success("Debugging started")
+                : McpToolResult.Error("The debugger did not enter running or break mode.");
         }
 
         private static async Task<McpToolResult> DebugStartWithoutDebuggingAsync(VsServiceAccessor accessor)
         {
-            var (dte, vsHwnd) = await accessor.RunOnUIThreadAsync(() =>
-            {
-                var d = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-                EnsureDebuggerEventsRooted(d);
-                return (d, VsWindowHelper.TryGetMainWindowHandle(d));
-            });
-
-            // Debug.StartWithoutDebugging does not attach the debugger, so debugger
-            // events won't fire. Phase 1 will hit the launch-wait cap and take the
-            // short-tail return path, giving a total lock ~= launch cap + 1 s tail
-            // — enough to cover most non-debugger cold starts without blocking.
-            await StartDebuggerWithFgLockAsync(accessor, dte, vsHwnd,
-                d => d.ExecuteCommand("Debug.StartWithoutDebugging"));
+            var dte = await accessor.GetDteAsync();
+            await accessor.RunOnUIThreadAsync(() => dte.ExecuteCommand("Debug.StartWithoutDebugging"));
             return McpToolResult.Success("Started without debugging");
-        }
-
-        private static void EnsureDebuggerEventsRooted(DTE2 dte)
-        {
-            if (_debuggerEvents != null) return;
-            try { _debuggerEvents = dte?.Events?.DebuggerEvents; } catch { }
-        }
-
-        /// <summary>
-        /// Stop the debugger and hold a scoped foreground lock over the entire
-        /// teardown lifetime: from Stop() call, through OnEnterDesignMode
-        /// (or a hard cap for silent/hang cases), plus a tail to absorb
-        /// post-Design-mode UI activation (Output pane flush, toolbar teardown,
-        /// Solution Explorer restoration) that would otherwise steal focus.
-        /// Assumes caller has verified the debugger is currently running.
-        /// </summary>
-        private static async Task StopDebuggerWithFgLockAsync(
-            VsServiceAccessor accessor, DTE2 dte, IntPtr vsHwnd)
-        {
-            using (FocusGuard.AcquireBuildLock(vsHwnd))
-            {
-                var tcs = new TaskCompletionSource<bool>();
-                _dispDebuggerEvents_OnEnterDesignModeEventHandler handler =
-                    reason => tcs.TrySetResult(true);
-
-                // Subscribe BEFORE calling Stop so the event cannot be missed.
-                try { if (_debuggerEvents != null) _debuggerEvents.OnEnterDesignMode += handler; } catch { }
-                try
-                {
-                    await accessor.RunOnUIThreadAsync(() =>
-                    {
-                        dte.Debugger.Stop(false);
-                    });
-
-                    // Anchor: OnEnterDesignMode, with hard cap for silent/hang cases.
-                    await Task.WhenAny(tcs.Task, Task.Delay(FocusGuard.DebugStopHardCapDuration));
-
-                    // Tail: absorb Output pane flush / toolbar teardown /
-                    // Solution Explorer restoration that fires post-Design-mode.
-                    await Task.Delay(FocusGuard.DebugStopTailDuration);
-                }
-                finally
-                {
-                    try { if (_debuggerEvents != null) _debuggerEvents.OnEnterDesignMode -= handler; } catch { }
-                }
-            }
         }
 
         private static async Task<McpToolResult> DebugStopAsync(VsServiceAccessor accessor)
         {
-            var (dte, vsHwnd, mode) = await accessor.RunOnUIThreadAsync(() =>
+            var dte = await accessor.GetDteAsync();
+            var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _dispDebuggerEvents_OnEnterDesignModeEventHandler onEnd = reason => stopped.TrySetResult(true);
+            DebuggerEvents events = null;
+            try
             {
-                var d = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-                EnsureDebuggerEventsRooted(d);
-                return (d, VsWindowHelper.TryGetMainWindowHandle(d), d.Debugger.CurrentMode);
-            });
-
-            if (mode == dbgDebugMode.dbgDesignMode)
-                return McpToolResult.Error("Debugger is not running");
-
-            await StopDebuggerWithFgLockAsync(accessor, dte, vsHwnd);
-            return McpToolResult.Success("Debugging stopped");
+                var dispatched = await accessor.RunOnUIThreadAsync(() =>
+                {
+                    if (dte.Debugger.CurrentMode == dbgDebugMode.dbgDesignMode) return false;
+                    events = dte.Events.DebuggerEvents;
+                    events.OnEnterDesignMode += onEnd;
+                    RunDebugCommand(() => dte.Debugger.Stop(false));
+                    return true;
+                });
+                if (!dispatched) return McpToolResult.Error("Debugger is not running");
+                await Task.WhenAny(stopped.Task, Task.Delay(TimeSpan.FromSeconds(15)));
+                return await accessor.RunOnUIThreadAsync(() => dte.Debugger.CurrentMode == dbgDebugMode.dbgDesignMode)
+                    ? McpToolResult.Success("Debugging stopped")
+                    : McpToolResult.Error("Debugger has not stopped.");
+            }
+            finally
+            {
+                if (events != null)
+                    await accessor.RunOnUIThreadAsync(() => { events.OnEnterDesignMode -= onEnd; });
+            }
         }
 
         private static async Task<McpToolResult> DebugRestartAsync(VsServiceAccessor accessor)
         {
-            var (dte, vsHwnd, mode) = await accessor.RunOnUIThreadAsync(() =>
-            {
-                var d = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-                EnsureDebuggerEventsRooted(d);
-                return (d, VsWindowHelper.TryGetMainWindowHandle(d), d.Debugger.CurrentMode);
-            });
-
-            if (mode == dbgDebugMode.dbgDesignMode)
-                return McpToolResult.Error("Debugger is not running");
-
-            // Step 1: Stop (scoped fg lock + event-anchored tail).
-            await StopDebuggerWithFgLockAsync(accessor, dte, vsHwnd);
-
-            // Step 2: Start (scoped fg lock + 3-phase window-anchored tail).
-            await StartDebuggerWithFgLockAsync(accessor, dte, vsHwnd,
-                d => d.Solution.SolutionBuild.Debug());
-            return McpToolResult.Success("Debugging restarted");
+            var stop = await DebugStopAsync(accessor);
+            if (stop.IsError) return stop;
+            return await DebugStartAsync(accessor);
         }
 
         private static async Task<McpToolResult> DebugAttachAsync(VsServiceAccessor accessor, JObject args)
@@ -410,7 +338,7 @@ namespace VsMcp.Extension.Tools
 
                         if (match)
                         {
-                            process.Attach();
+                            RunDebugCommand(() => process.Attach());
                             return McpToolResult.Success(new
                             {
                                 message = $"Attached to process: {process.Name} (PID: {process.ProcessID})",
@@ -436,7 +364,7 @@ namespace VsMcp.Extension.Tools
                 if (dte.Debugger.CurrentMode != dbgDebugMode.dbgRunMode)
                     return McpToolResult.Error("Debugger must be in Running mode to break");
 
-                dte.Debugger.Break(false);
+                RunDebugCommand(() => dte.Debugger.Break(false));
                 return McpToolResult.Success("Debugger paused");
             });
         }
@@ -451,7 +379,7 @@ namespace VsMcp.Extension.Tools
                 if (dte.Debugger.CurrentMode != dbgDebugMode.dbgBreakMode)
                     return McpToolResult.Error("Debugger must be in Break mode to continue");
 
-                dte.Debugger.Go(false);
+                RunDebugCommand(() => dte.Debugger.Go(false));
                 return McpToolResult.Success("Execution continued");
             });
         }
@@ -473,13 +401,13 @@ namespace VsMcp.Extension.Tools
                 switch (direction)
                 {
                     case "over":
-                        dte.Debugger.StepOver(false);
+                        RunDebugCommand(() => dte.Debugger.StepOver(false));
                         return McpToolResult.Success("Stepped over");
                     case "into":
-                        dte.Debugger.StepInto(false);
+                        RunDebugCommand(() => dte.Debugger.StepInto(false));
                         return McpToolResult.Success("Stepped into");
                     case "out":
-                        dte.Debugger.StepOut(false);
+                        RunDebugCommand(() => dte.Debugger.StepOut(false));
                         return McpToolResult.Success("Stepped out");
                     default:
                         return McpToolResult.Error($"Unknown direction: '{direction}'. Use 'over', 'into', or 'out'.");
@@ -537,18 +465,12 @@ namespace VsMcp.Extension.Tools
                 if (dte.Debugger.CurrentMode != dbgDebugMode.dbgBreakMode)
                     return McpToolResult.Error("Debugger must be in Break mode to get locals");
 
-                var frame = dte.Debugger.CurrentStackFrame;
-
-                // If current frame has no locals (e.g., native code), try to find a managed frame
-                if (frame == null || frame.Locals == null || frame.Locals.Count == 0)
-                {
-                    if (!DebugHelpers.TryNavigateToManagedFrame(dte.Debugger))
-                        return McpToolResult.Error("No managed stack frame found. The debugger is stopped in native code.");
-                    frame = dte.Debugger.CurrentStackFrame;
-                }
-
+                var frame = DebugHelpers.FindFrameWithLocals(dte.Debugger, out var threadId);
+                if (frame?.Locals == null)
+                    return McpToolResult.Error("No frame with accessible locals was found.");
                 var locals = new List<object>();
-                var frameInfo = new { functionName = frame.FunctionName, language = frame.Language };
+                var frameInfo = new { threadId, functionName = frame.FunctionName, language = frame.Language,
+                    file = DebugHelpers.TryGetFrameFileName(frame), line = DebugHelpers.TryGetFrameLine(frame) };
 
                 foreach (Expression local in frame.Locals)
                 {
@@ -667,24 +589,14 @@ namespace VsMcp.Extension.Tools
                 if (dte.Debugger.CurrentMode != dbgDebugMode.dbgBreakMode)
                     return McpToolResult.Error("Debugger must be in Break mode to evaluate expressions");
 
-                // Try evaluation, searching across frames and threads for one that works
                 var evalResult = DebugHelpers.TryEvaluateExpression(dte.Debugger, expression);
                 if (evalResult == null)
-                    return McpToolResult.Error("Expression evaluation failed: no suitable managed frame found");
+                    return McpToolResult.Error("Expression evaluation failed: expression is unavailable in the selected frame");
 
                 var resultText = $"[debug_evaluate] {expression} = {evalResult.Value}  ({evalResult.Type})";
                 try
                 {
-                    var outputWindow = dte.ToolWindows.OutputWindow;
-                    OutputWindowPane pane = null;
-                    foreach (OutputWindowPane p in outputWindow.OutputWindowPanes)
-                    {
-                        if (p.Name == "VsMcp") { pane = p; break; }
-                    }
-                    if (pane == null)
-                        pane = outputWindow.OutputWindowPanes.Add("VsMcp");
-                    pane.OutputString(resultText + Environment.NewLine);
-                    if (!FocusGuard.Enabled) pane.Activate();
+                    OutputTools.WriteLine(dte, "VsMcp", resultText);
                 }
                 catch { /* best-effort */ }
 

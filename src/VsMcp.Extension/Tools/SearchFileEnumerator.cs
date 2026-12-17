@@ -6,6 +6,14 @@ using System.Text.RegularExpressions;
 
 namespace VsMcp.Extension.Tools
 {
+    internal static class SearchRegex
+    {
+        internal static Regex Create(string pattern, RegexOptions options)
+        {
+            return new Regex(pattern, options, TimeSpan.FromMilliseconds(250));
+        }
+    }
+
     internal static class SearchFileEnumerator
     {
         private static readonly HashSet<string> ExcludedDirectories = new HashSet<string>(
@@ -18,7 +26,7 @@ namespace VsMcp.Extension.Tools
             if (patterns.Length == 0)
                 patterns = new[] { "*.*" };
 
-            var filters = patterns.Select(pattern => new Regex(
+            var filters = patterns.Select(pattern => SearchRegex.Create(
                 "^" + Regex.Escape(pattern == "*.*" ? "*" : pattern)
                     .Replace("\\*", ".*").Replace("\\?", ".") + "$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)).ToArray();

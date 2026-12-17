@@ -5,7 +5,6 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using EnvDTE;
 using Task = System.Threading.Tasks.Task;
 using Microsoft.VisualStudio.Imaging;
 using Microsoft.VisualStudio.Shell;
@@ -30,14 +29,16 @@ namespace VsMcp.Extension.Tools
             Pending = 0,
             Approved = 1,
             Rejected = 2,
-            Expired = 3
+            Expired = 3,
+            Applying,
+            Failed
         }
 
         private class PendingEdit
         {
             public string Id { get; set; }
             public string FilePath { get; set; }
-            public string OriginalContent { get; set; }
+            public EditorFileEdit Original { get; set; }
             public string NewContent { get; set; }
             public string DiffSummary { get; set; }
             public int Status; // EditStatus as int for Interlocked
@@ -53,7 +54,7 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "edit_preview",
-                    "Show a diff preview of proposed changes in VS and create a pending edit for approval. " +
+                    "Show a diff preview of proposed changes in VS and create a pending edit for approval. Requires a clean original document. " +
                     "Use oldText+newText for partial replacement (like file_edit), or content for full replacement (like file_write).",
                     SchemaBuilder.Create()
                         .AddString("path", "Full path to the file to edit", required: true)
@@ -66,7 +67,7 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "edit_approve",
-                    "Approve a pending edit and apply the changes to the file",
+                    "Approve a pending edit if the original file and editor version still match the preview",
                     SchemaBuilder.Create()
                         .AddString("pendingId", "The pending edit ID to approve", required: true)
                         .Build()),
@@ -111,41 +112,19 @@ namespace VsMcp.Extension.Tools
             if (isFullReplace && isPartialReplace)
                 return McpToolResult.Error("Cannot specify both 'content' and 'oldText'. Use one mode only.");
 
-            // Read original file
+            path = Path.GetFullPath(path);
+            EditorFileEdit original;
             string originalContent;
-            if (File.Exists(path))
-            {
-                originalContent = File.ReadAllText(path);
-            }
-            else if (isFullReplace)
-            {
-                originalContent = "";
-            }
-            else
-            {
-                return McpToolResult.Error($"File not found: {path}");
-            }
-
-            // Compute new content
             string newFileContent;
-            if (isFullReplace)
+            try
             {
-                newFileContent = content;
+                original = await accessor.RunOnUIThreadAsync(() => EditorFileEdit.Capture(path, isFullReplace));
+                originalContent = original.Original;
+                newFileContent = isFullReplace ? content : DiskEditVersion.ReplaceUnique(originalContent, oldText, newText ?? "");
             }
-            else
+            catch (Exception ex)
             {
-                if (string.IsNullOrEmpty(oldText))
-                    return McpToolResult.Error("Parameter 'oldText' is required for partial replacement");
-
-                var index = originalContent.IndexOf(oldText, StringComparison.Ordinal);
-                if (index < 0)
-                    return McpToolResult.Error("oldText not found in file");
-
-                var secondIndex = originalContent.IndexOf(oldText, index + 1, StringComparison.Ordinal);
-                if (secondIndex >= 0)
-                    return McpToolResult.Error("oldText appears multiple times in the file. Provide more context to make it unique.");
-
-                newFileContent = originalContent.Substring(0, index) + (newText ?? "") + originalContent.Substring(index + oldText.Length);
+                return McpToolResult.Error(ex.Message);
             }
 
             // Generate diff summary
@@ -159,14 +138,12 @@ namespace VsMcp.Extension.Tools
             {
                 Id = pendingId,
                 FilePath = path,
-                OriginalContent = originalContent,
+                Original = original,
                 NewContent = newFileContent,
                 DiffSummary = diffSummary,
                 Status = (int)EditStatus.Pending,
                 CreatedAt = DateTime.UtcNow
             };
-
-            _pendingEdits[pendingId] = pending;
 
             // Write temp file and show diff on UI thread
             try
@@ -178,23 +155,15 @@ namespace VsMcp.Extension.Tools
                 File.WriteAllText(tempFile, newFileContent, Encoding.UTF8);
                 pending.TempFilePath = tempFile;
 
-                // If original file doesn't exist (new file), create a temp for the left side too
-                string leftFile = path;
-                string leftTempFile = null;
-                if (!File.Exists(path))
-                {
-                    leftTempFile = Path.Combine(tempDir, $"{pendingId}_empty_{fileName}");
-                    File.WriteAllText(leftTempFile, "", Encoding.UTF8);
-                    leftFile = leftTempFile;
-                }
+                var leftFile = Path.Combine(tempDir, $"{pendingId}_original_{fileName}");
+                File.WriteAllText(leftFile, originalContent, Encoding.UTF8);
 
                 await accessor.RunOnUIThreadAsync(() =>
                 {
                     var diffService = (IVsDifferenceService)Package.GetGlobalService(typeof(SVsDifferenceService));
                     if (diffService == null)
                     {
-                        System.Diagnostics.Debug.WriteLine("[VsMcp] IVsDifferenceService not available");
-                        return;
+                        throw new InvalidOperationException("IVsDifferenceService not available");
                     }
 
                     var frame = diffService.OpenComparisonWindow2(
@@ -208,55 +177,54 @@ namespace VsMcp.Extension.Tools
                         null,
                         0);
 
-                    if (frame != null)
+                    if (frame == null) throw new InvalidOperationException("Cannot open comparison window.");
+                    Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(frame.Show());
+                    pending.DiffWindowFrame = frame;
+                    _pendingEdits[pendingId] = pending;
+
+                    // Add InfoBar
+                    try
                     {
-                        frame.Show();
-                        pending.DiffWindowFrame = frame;
-
-                        // Add InfoBar
-                        try
+                        object hostObj;
+                        frame.GetProperty((int)__VSFPROPID7.VSFPROPID_InfoBarHost, out hostObj);
+                        var infoBarHost = hostObj as IVsInfoBarHost;
+                        if (infoBarHost != null)
                         {
-                            object hostObj;
-                            frame.GetProperty((int)__VSFPROPID7.VSFPROPID_InfoBarHost, out hostObj);
-                            var infoBarHost = hostObj as IVsInfoBarHost;
-                            if (infoBarHost != null)
+                            var textSpans = new IVsInfoBarTextSpan[]
                             {
-                                var textSpans = new IVsInfoBarTextSpan[]
-                                {
-                                    new InfoBarTextSpan("AI proposed edit — review the diff and choose: ")
-                                };
-                                var actionItems = new IVsInfoBarActionItem[]
-                                {
-                                    new InfoBarButton("Approve"),
-                                    new InfoBarButton("Reject")
-                                };
-                                var model = new InfoBarModel(textSpans, actionItems, KnownMonikers.StatusInformation, isCloseButtonVisible: true);
+                                new InfoBarTextSpan("AI proposed edit — review the diff and choose: ")
+                            };
+                            var actionItems = new IVsInfoBarActionItem[]
+                            {
+                                new InfoBarButton("Approve"),
+                                new InfoBarButton("Reject")
+                            };
+                            var model = new InfoBarModel(textSpans, actionItems, KnownMonikers.StatusInformation, isCloseButtonVisible: true);
 
-                                var factory = (IVsInfoBarUIFactory)Package.GetGlobalService(typeof(SVsInfoBarUIFactory));
-                                if (factory != null)
+                            var factory = (IVsInfoBarUIFactory)Package.GetGlobalService(typeof(SVsInfoBarUIFactory));
+                            if (factory != null)
+                            {
+                                var uiElement = factory.CreateInfoBar(model);
+                                if (uiElement != null)
                                 {
-                                    var uiElement = factory.CreateInfoBar(model);
-                                    if (uiElement != null)
-                                    {
-                                        var handler = new InfoBarEventHandler(pending, accessor);
-                                        uiElement.Advise(handler, out var cookie);
-                                        pending.InfoBarElement = uiElement;
-                                        pending.InfoBarCookie = cookie;
-                                        infoBarHost.AddInfoBar(uiElement);
-                                    }
+                                    var handler = new InfoBarEventHandler(pending, accessor);
+                                    uiElement.Advise(handler, out var cookie);
+                                    pending.InfoBarElement = uiElement;
+                                    pending.InfoBarCookie = cookie;
+                                    infoBarHost.AddInfoBar(uiElement);
                                 }
                             }
                         }
-                        catch (Exception ex)
-                        {
-                            System.Diagnostics.Debug.WriteLine($"[VsMcp] InfoBar setup failed: {ex.Message}");
-                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"[VsMcp] InfoBar setup failed: {ex.Message}");
                     }
                 });
             }
             catch (Exception ex)
             {
-                _pendingEdits.TryRemove(pendingId, out _);
+                await CleanUpAsync(accessor, pending);
                 return McpToolResult.Error($"Failed to show diff preview: {ex.Message}");
             }
 
@@ -280,8 +248,13 @@ namespace VsMcp.Extension.Tools
             if (!_pendingEdits.TryGetValue(pendingId, out var pending))
                 return McpToolResult.Error($"Pending edit '{pendingId}' not found");
 
-            // Atomically transition from Pending to Approved
-            var prev = Interlocked.CompareExchange(ref pending.Status, (int)EditStatus.Approved, (int)EditStatus.Pending);
+            return await ApproveAsync(accessor, pending);
+        }
+
+        private static async Task<McpToolResult> ApproveAsync(VsServiceAccessor accessor, PendingEdit pending)
+        {
+            var pendingId = pending.Id;
+            var prev = Interlocked.CompareExchange(ref pending.Status, (int)EditStatus.Applying, (int)EditStatus.Pending);
             if (prev != (int)EditStatus.Pending)
             {
                 var currentStatus = (EditStatus)pending.Status;
@@ -290,12 +263,17 @@ namespace VsMcp.Extension.Tools
 
             try
             {
-                ApplyEdit(pending);
-                await CleanUpAsync(accessor, pending);
+                await accessor.RunOnUIThreadAsync(() => pending.Original.Apply(pending.FilePath, pending.NewContent));
+                Volatile.Write(ref pending.Status, (int)EditStatus.Approved);
             }
             catch (Exception ex)
             {
+                Volatile.Write(ref pending.Status, (int)EditStatus.Failed);
                 return McpToolResult.Error($"Failed to apply edit: {ex.Message}");
+            }
+            finally
+            {
+                await CleanUpAsync(accessor, pending);
             }
 
             return McpToolResult.Success(new
@@ -369,34 +347,6 @@ namespace VsMcp.Extension.Tools
             }));
         }
 
-        private static void ApplyEdit(PendingEdit pending)
-        {
-            var dir = Path.GetDirectoryName(pending.FilePath);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
-
-            File.WriteAllText(pending.FilePath, pending.NewContent, Encoding.UTF8);
-        }
-
-        private static async Task RefreshEditorAsync(VsServiceAccessor accessor, string path)
-        {
-            await accessor.RunOnUIThreadAsync(() =>
-            {
-                var dte = ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-
-                foreach (Document doc in dte.Documents)
-                {
-                    if (string.Equals(doc.FullName, path, StringComparison.OrdinalIgnoreCase))
-                    {
-                        doc.Close(vsSaveChanges.vsSaveChangesNo);
-                        dte.ItemOperations.OpenFile(path, EnvDTE.Constants.vsViewKindTextView);
-                        break;
-                    }
-                }
-            });
-        }
-
         private static async Task CleanUpAsync(VsServiceAccessor accessor, PendingEdit pending)
         {
             // Close diff window on UI thread
@@ -425,10 +375,10 @@ namespace VsMcp.Extension.Tools
                 try { File.Delete(pending.TempFilePath); } catch { }
             }
 
-            // Also delete the empty left-side temp file if it exists
+            // A snapshot keeps the left side stable if the source is edited.
             var tempDir = Path.Combine(Path.GetTempPath(), "VsMcp", "preview");
-            var emptyFile = Path.Combine(tempDir, $"{pending.Id}_empty_{Path.GetFileName(pending.FilePath)}");
-            try { if (File.Exists(emptyFile)) File.Delete(emptyFile); } catch { }
+            var originalFile = Path.Combine(tempDir, $"{pending.Id}_original_{Path.GetFileName(pending.FilePath)}");
+            try { if (File.Exists(originalFile)) File.Delete(originalFile); } catch { }
 
             // Remove from dictionary
             _pendingEdits.TryRemove(pending.Id, out _);
@@ -475,12 +425,11 @@ namespace VsMcp.Extension.Tools
                 var text = actionItem.Text;
                 if (text == "Approve")
                 {
-                    var prev = Interlocked.CompareExchange(ref _pending.Status, (int)EditStatus.Approved, (int)EditStatus.Pending);
-                    if (prev == (int)EditStatus.Pending)
+                    var result = ThreadHelper.JoinableTaskFactory.Run(() => ApproveAsync(_accessor, _pending));
+                    if (result.IsError)
                     {
-                        ApplyEdit(_pending);
-                        _ = RefreshEditorAsync(_accessor, _pending.FilePath);
-                        _ = CleanUpAsync(_accessor, _pending);
+                        var statusBar = (IVsStatusbar)Package.GetGlobalService(typeof(SVsStatusbar));
+                        statusBar?.SetText(result.Content[0].Text);
                     }
                 }
                 else if (text == "Reject")

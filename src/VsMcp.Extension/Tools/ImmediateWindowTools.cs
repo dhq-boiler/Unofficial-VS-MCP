@@ -39,7 +39,6 @@ namespace VsMcp.Extension.Tools
                 if (dte.Debugger.CurrentMode != dbgDebugMode.dbgBreakMode)
                     return McpToolResult.Error("Debugger must be in Break mode to execute expressions");
 
-                // Use frame search logic to find a suitable managed frame (allowSideEffects = true)
                 var result = DebugHelpers.TryEvaluateExpression(dte.Debugger, expression, true, timeout);
 
                 if (result != null)
@@ -52,7 +51,7 @@ namespace VsMcp.Extension.Tools
                     });
                 }
 
-                return McpToolResult.Error("Expression evaluation failed: no suitable managed frame found");
+                return McpToolResult.Error("Expression evaluation failed: expression is unavailable in the selected frame");
             });
         }
     }

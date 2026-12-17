@@ -21,7 +21,6 @@ namespace VsMcp.Extension.Services
     {
         private TcpClient _tcp;
         private NetworkStream _stream;
-        private CancellationTokenSource _cts;
 
         private string _rootActor;
         private string _tabActor;
@@ -29,8 +28,7 @@ namespace VsMcp.Extension.Services
         private string _walkerActor;
         private string _inspectorActor;
 
-        private readonly ConcurrentDictionary<string, TaskCompletionSource<JObject>> _pending
-            = new ConcurrentDictionary<string, TaskCompletionSource<JObject>>();
+        private BrowserCommands<string> _commands;
 
         private readonly CircularBuffer<ConsoleMessage> _consoleMessages = new CircularBuffer<ConsoleMessage>(200);
         private readonly CircularBuffer<NetworkEntry> _networkEntries = new CircularBuffer<NetworkEntry>(200);
@@ -39,15 +37,9 @@ namespace VsMcp.Extension.Services
 
         private bool _consoleEnabled;
         private bool _networkEnabled;
-        private int _nextRequestId;
-
-        // For evaluateJSAsync: the next evaluation result TCS (registered before sending command)
-        private volatile TaskCompletionSource<JObject> _pendingEvalResult;
-
-        private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
         private static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(30);
 
-        public bool IsConnected => _tcp != null && _tcp.Connected;
+        public bool IsConnected => _commands?.IsClosed == false && _tcp?.Connected == true;
         public string BrowserUrl { get; private set; }
         public BrowserType BrowserType => BrowserType.Firefox;
         public int ConsoleMessageCount => _consoleMessages.Count;
@@ -82,7 +74,6 @@ namespace VsMcp.Extension.Services
                     throw new Exception("No Firefox found on ports 6000-6009. Start Firefox with: firefox -start-debugger-server 6000");
             }
 
-            _cts = new CancellationTokenSource();
             _stream = _tcp.GetStream();
             BrowserUrl = $"tcp://localhost:{connectedPort}";
 
@@ -90,8 +81,6 @@ namespace VsMcp.Extension.Services
             // Must be done BEFORE starting the receive loop to avoid concurrent stream reads.
             var greeting = await ReceiveFirstMessageAsync();
 
-            // Start receive loop after greeting is consumed
-            _ = Task.Run(() => ReceiveLoopAsync());
             _rootActor = greeting.Value<string>("from");
 
             if (string.IsNullOrEmpty(_rootActor))
@@ -106,8 +95,25 @@ namespace VsMcp.Extension.Services
                 throw new Exception($"Connected but applicationType is '{applicationType}', expected 'browser'");
             }
 
-            // List tabs and attach to the first one
-            await AttachToTabAsync();
+            var stream = _stream;
+            var commands = new BrowserCommands<string>(async (payload, token) =>
+            {
+                var header = Encoding.ASCII.GetBytes($"{payload.Length}:");
+                await stream.WriteAsync(header, 0, header.Length, token).ConfigureAwait(false);
+                await stream.WriteAsync(payload, 0, payload.Length, token).ConfigureAwait(false);
+            }, _tcp.Close, CommandTimeout, abortOnTimeout: true);
+            _commands = commands;
+            _ = ReceiveLoopAsync(stream, commands);
+            try
+            {
+                await AttachToTabAsync();
+                EnsureConnected();
+            }
+            catch
+            {
+                commands.Close();
+                throw;
+            }
 
             Debug.WriteLine($"[VsMcp.Web] Connected to Firefox RDP at localhost:{connectedPort}");
         }
@@ -119,8 +125,8 @@ namespace VsMcp.Extension.Services
             _consoleEnabled = false;
             _networkEnabled = false;
 
-            // Try to detach from tab
-            if (_tabActor != null)
+            // Waiting for detach behind a stalled command would delay disconnect.
+            if (_tabActor != null && _commands?.Count == 0)
             {
                 try
                 {
@@ -129,26 +135,19 @@ namespace VsMcp.Extension.Services
                 catch { }
             }
 
-            _cts?.Cancel();
+            _commands?.Close();
 
             try { _stream?.Close(); } catch { }
             try { _tcp?.Close(); } catch { }
 
             _tcp = null;
             _stream = null;
-            _cts = null;
             BrowserUrl = null;
             _rootActor = null;
             _tabActor = null;
             _consoleActor = null;
             _walkerActor = null;
             _inspectorActor = null;
-
-            foreach (var kvp in _pending)
-            {
-                kvp.Value.TrySetException(new Exception("Connection closed"));
-            }
-            _pending.Clear();
         }
 
         #region Console
@@ -395,37 +394,10 @@ namespace VsMcp.Extension.Services
             if (_consoleActor == null)
                 throw new Exception("Console actor not available. Tab may not be attached.");
 
-            // Register TCS BEFORE sending command to avoid race with evaluationResult event
-            var evalTcs = new TaskCompletionSource<JObject>();
-            _pendingEvalResult = evalTcs;
-
-            var initialResponse = await SendRdpAsync(_consoleActor, "evaluateJSAsync", new JObject
+            var result = await SendRdpAsync(_consoleActor, "evaluateJSAsync", new JObject
             {
                 ["text"] = expression
             });
-
-            // evaluateJSAsync returns a resultID; the actual result comes as an evaluationResult event
-            var resultId = initialResponse.Value<string>("resultID");
-
-            JObject result;
-            if (resultId != null)
-            {
-                using (var timeoutCts = new CancellationTokenSource(CommandTimeout))
-                using (timeoutCts.Token.Register(() =>
-                {
-                    _pendingEvalResult = null;
-                    evalTcs.TrySetException(new TimeoutException("Waiting for evaluationResult timed out."));
-                }))
-                {
-                    result = await evalTcs.Task;
-                }
-            }
-            else
-            {
-                _pendingEvalResult = null;
-                // Older Firefox: result is inline
-                result = initialResponse;
-            }
 
             // Check for exception
             var hasException = result["hasException"]?.Value<bool>() == true;
@@ -707,9 +679,6 @@ namespace VsMcp.Extension.Services
         {
             EnsureConnected();
 
-            var requestId = Interlocked.Increment(ref _nextRequestId);
-            var pendingKey = $"{toActor}:{type}:{requestId}";
-
             var msg = new JObject
             {
                 ["to"] = toActor,
@@ -724,55 +693,43 @@ namespace VsMcp.Extension.Services
                 }
             }
 
-            var tcs = new TaskCompletionSource<JObject>();
-            _pending[pendingKey] = tcs;
-            // Also register by actor for responses that don't include the type
-            var actorKey = $"{toActor}:{requestId}";
-            _pending[actorKey] = tcs;
+            var payload = Encoding.UTF8.GetBytes(msg.ToString(Formatting.None));
+            if (type != "evaluateJSAsync")
+                return await _commands.SendAsync(toActor, payload, IgnoreEvaluationEvents).ConfigureAwait(false);
 
-            var json = msg.ToString(Formatting.None);
-            var payload = Encoding.UTF8.GetBytes(json);
-            var header = Encoding.UTF8.GetBytes($"{payload.Length}:");
+            string resultId = null;
+            JObject earlyResult = null;
+            JObject SelectEvaluation(JObject response)
+            {
+                if (response.Value<string>("type") == "evaluationResult")
+                {
+                    if (resultId == null) earlyResult = response;
+                    return resultId != null && response.Value<string>("resultID") == resultId ? response : null;
+                }
 
-            await _sendLock.WaitAsync();
-            try
-            {
-                await _stream.WriteAsync(header, 0, header.Length);
-                await _stream.WriteAsync(payload, 0, payload.Length);
-                await _stream.FlushAsync();
+                resultId = response.Value<string>("resultID");
+                if (resultId == null) return response;
+                return earlyResult?.Value<string>("resultID") == resultId ? earlyResult : null;
             }
-            finally
-            {
-                _sendLock.Release();
-            }
-
-            using (var timeoutCts = new CancellationTokenSource(CommandTimeout))
-            using (timeoutCts.Token.Register(() =>
-            {
-                tcs.TrySetException(new TimeoutException("Firefox RDP command timed out after 30 seconds."));
-            }))
-            {
-                return await tcs.Task;
-            }
+            return await _commands.SendAsync(toActor, payload, SelectEvaluation).ConfigureAwait(false);
         }
 
-        private async Task ReceiveLoopAsync()
-        {
-            var buffer = new byte[65536];
+        private static JObject IgnoreEvaluationEvents(JObject message) =>
+            message.Value<string>("type") == "evaluationResult" ? null : message;
 
+        private async Task ReceiveLoopAsync(NetworkStream stream, BrowserCommands<string> commands)
+        {
+            var buffer = new byte[1];
             try
             {
-                while (_tcp != null && _tcp.Connected && !_cts.Token.IsCancellationRequested)
+                while (!commands.IsClosed)
                 {
-                    // Read length prefix
                     var lengthStr = new StringBuilder();
                     while (true)
                     {
-                        int b = _stream.ReadByte();
-                        if (b == -1) return; // Connection closed
-                        char c = (char)b;
-                        if (c == ':') break;
-                        lengthStr.Append(c);
+                        if (await stream.ReadAsync(buffer, 0, 1).ConfigureAwait(false) == 0) return;
+                        if (buffer[0] == ':') break;
+                        lengthStr.Append((char)buffer[0]);
                     }
 
                     if (!int.TryParse(lengthStr.ToString(), out int length) || length <= 0)
@@ -783,7 +740,7 @@ namespace VsMcp.Extension.Services
                     int totalRead = 0;
                     while (totalRead < length)
                     {
-                        int bytesRead = await _stream.ReadAsync(body, totalRead, length - totalRead);
+                        int bytesRead = await stream.ReadAsync(body, totalRead, length - totalRead).ConfigureAwait(false);
                         if (bytesRead == 0) return; // Connection closed
                         totalRead += bytesRead;
                     }
@@ -799,7 +756,7 @@ namespace VsMcp.Extension.Services
                         continue;
                     }
 
-                    HandleRdpMessage(msg);
+                    HandleRdpMessage(commands, msg);
                 }
             }
             catch (ObjectDisposedException) { }
@@ -808,6 +765,7 @@ namespace VsMcp.Extension.Services
             {
                 Debug.WriteLine($"[VsMcp.Web] Firefox ReceiveLoop error: {ex.Message}");
             }
+            finally { commands.Close(); }
         }
 
         // Known RDP event types that should NOT consume pending command responses
@@ -816,48 +774,25 @@ namespace VsMcp.Extension.Services
             "consoleAPICall", "pageError", "networkEvent", "networkEventUpdate",
             "tabNavigated", "tabDetached", "tabListChanged",
             "resource-available-form", "resource-updated-form", "resource-destroyed-form",
-            "propertyChange", "newSource", "updatedSource",
-            "evaluationResult"
+            "propertyChange", "newSource", "updatedSource"
         };
 
-        private void HandleRdpMessage(JObject msg)
+        private void HandleRdpMessage(BrowserCommands<string> commands, JObject msg)
         {
             var from = msg.Value<string>("from") ?? "";
             var type = msg.Value<string>("type") ?? "";
 
-            // Route known events directly to event handler without consuming pending entries
             if (_eventTypes.Contains(type))
             {
                 HandleRdpEvent(type, msg);
                 return;
             }
 
-            // Try to match pending requests
-            // RDP responses come back from the actor we sent to
-            var keysToTry = _pending.Keys.Where(k => k.StartsWith(from + ":")).ToList();
-            foreach (var key in keysToTry)
-            {
-                if (_pending.TryRemove(key, out var tcs))
-                {
-                    // Remove any duplicate keys pointing to the same TCS
-                    var otherKeys = _pending.Where(kvp => kvp.Value == tcs).Select(kvp => kvp.Key).ToList();
-                    foreach (var ok in otherKeys) _pending.TryRemove(ok, out _);
-
-                    if (msg.Value<string>("error") != null)
-                    {
-                        var errMsg = msg.Value<string>("message") ?? msg.Value<string>("error") ?? "Unknown RDP error";
-                        tcs.TrySetException(new Exception($"Firefox RDP error: {errMsg}"));
-                    }
-                    else
-                    {
-                        tcs.TrySetResult(msg);
-                    }
-                    return;
-                }
-            }
-
-            // Unmatched message - treat as event
-            HandleRdpEvent(type, msg);
+            var error = msg.Value<string>("error");
+            if (error != null)
+                commands.Receive(from, null, new Exception($"Firefox RDP error: {msg.Value<string>("message") ?? error}"));
+            else
+                commands.Receive(from, msg);
         }
 
         private void HandleRdpEvent(string type, JObject msg)
@@ -952,14 +887,6 @@ namespace VsMcp.Extension.Services
                     }
                     break;
 
-                case "evaluationResult":
-                    {
-                        // evaluateJSAsync sends the actual result as a separate evaluationResult event
-                        var evalTcs = _pendingEvalResult;
-                        _pendingEvalResult = null;
-                        evalTcs?.TrySetResult(msg);
-                    }
-                    break;
             }
         }
 
@@ -973,12 +900,11 @@ namespace VsMcp.Extension.Services
 
         public void Dispose()
         {
-            _cts?.Cancel();
+            _commands?.Close();
             try { _stream?.Close(); } catch { }
             try { _tcp?.Close(); } catch { }
             _tcp = null;
             _stream = null;
-            _sendLock?.Dispose();
         }
     }
 }

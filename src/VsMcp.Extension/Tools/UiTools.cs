@@ -19,7 +19,7 @@ using VsMcp.Shared.Protocol;
 using static VsMcp.Extension.Tools.NativeMethods;
 namespace VsMcp.Extension.Tools
 {
-    public static class UiTools
+    public static partial class UiTools
     {
 
         private const int UiaTimeoutSeconds = 30;
@@ -58,6 +58,7 @@ namespace VsMcp.Extension.Tools
 
         public static void Register(McpToolRegistry registry, VsServiceAccessor accessor)
         {
+            RegisterComputer(registry, accessor);
             // UI Capture tools
             registry.Register(
                 new McpToolDefinition(
@@ -175,9 +176,9 @@ namespace VsMcp.Extension.Tools
                 new McpToolDefinition(
                     "ui_click",
                     "[Windows UIA — desktop app being debugged] Click a UI element in a Win32/WPF/WinForms application by AutomationId, Name, or screen coordinates. " +
-                    "When an element is given, InvokePattern is tried first (no cursor movement). " +
-                    "For physical clicks (coordinates or pattern-less elements), the cursor is restored " +
-                    "to its previous position by default. " +
+                    "Use a unique AutomationId or a Name matching one invokable element. UIA runs with automatic focus disabled. " +
+                    "Physical clicks require allowPhysicalInput=true. The cursor is restored " +
+                    "when still controlled by this operation. " +
                     "For clicking DOM elements in a browser page use web_element_click (CSS selector) instead.",
                     SchemaBuilder.Create()
                         .AddString("automationId", "AutomationId of the UI element to click")
@@ -186,15 +187,16 @@ namespace VsMcp.Extension.Tools
                         .AddInteger("y", "Screen Y coordinate to click (used if automationId and name are not provided)")
                         .AddInteger("waitMs", "Milliseconds to wait after clicking (default: 0)")
                         .AddBoolean("restoreCursor", "Restore cursor to its previous position after physical click (default: true)")
-                        .AddBoolean("blockInput", "Block user input during physical click for full isolation. Requires admin (default: false)")
+                        .AddBoolean("allowPhysicalInput", "Permit physical input only while the target already has foreground focus (default: false)")
+                        .AddBoolean("blockInput", "Deprecated. Only false is supported. User input always remains enabled.")
                         .Build()),
-                args => UiClickAsync(accessor, args));
+                args => RunInputAsync(accessor, args, InputAction.Click));
 
             registry.Register(
                 new McpToolDefinition(
                     "ui_double_click",
                     "[Windows UIA — desktop app being debugged] Double-click a UI element in a desktop app by AutomationId, Name, or screen coordinates. " +
-                    "Always uses physical mouse events; cursor is restored to its previous position by default. " +
+                    "Requires allowPhysicalInput=true and an already focused debuggee. " +
                     "Browser DOM has no double-click helper — use web_js_execute with dispatchEvent('dblclick').",
                     SchemaBuilder.Create()
                         .AddString("automationId", "AutomationId of the UI element to double-click")
@@ -203,15 +205,16 @@ namespace VsMcp.Extension.Tools
                         .AddInteger("y", "Screen Y coordinate to double-click (used if automationId and name are not provided)")
                         .AddInteger("waitMs", "Milliseconds to wait after double-clicking (default: 0)")
                         .AddBoolean("restoreCursor", "Restore cursor to its previous position after the click (default: true)")
-                        .AddBoolean("blockInput", "Block user input during the click for full isolation. Requires admin (default: false)")
+                        .AddBoolean("allowPhysicalInput", "Permit physical input only while the target already has foreground focus (default: false)")
+                        .AddBoolean("blockInput", "Deprecated. Only false is supported. User input always remains enabled.")
                         .Build()),
-                args => UiDoubleClickAsync(accessor, args));
+                args => RunInputAsync(accessor, args, InputAction.DoubleClick));
 
             registry.Register(
                 new McpToolDefinition(
                     "ui_right_click",
                     "[Windows UIA — desktop app being debugged] Right-click a UI element in a desktop app by AutomationId, Name, or screen coordinates to open context menus. " +
-                    "Always uses physical mouse events; cursor is restored to its previous position by default. " +
+                    "Requires allowPhysicalInput=true and an already focused debuggee. " +
                     "Browser DOM has no right-click helper — use web_js_execute with dispatchEvent('contextmenu').",
                     SchemaBuilder.Create()
                         .AddString("automationId", "AutomationId of the UI element to right-click")
@@ -220,15 +223,16 @@ namespace VsMcp.Extension.Tools
                         .AddInteger("y", "Screen Y coordinate to right-click (used if automationId and name are not provided)")
                         .AddInteger("waitMs", "Milliseconds to wait after right-clicking (default: 0)")
                         .AddBoolean("restoreCursor", "Restore cursor to its previous position after the click (default: true)")
-                        .AddBoolean("blockInput", "Block user input during the click for full isolation. Requires admin (default: false)")
+                        .AddBoolean("allowPhysicalInput", "Permit physical input only while the target already has foreground focus (default: false)")
+                        .AddBoolean("blockInput", "Deprecated. Only false is supported. User input always remains enabled.")
                         .Build()),
-                args => UiRightClickAsync(accessor, args));
+                args => RunInputAsync(accessor, args, InputAction.RightClick));
 
             registry.Register(
                 new McpToolDefinition(
                     "ui_drag",
                     "[Windows UIA — desktop app being debugged] Perform a drag-and-drop operation in a desktop app from start coordinates to end coordinates. " +
-                    "Cursor is restored to its previous position after the drag completes by default. " +
+                    "Requires allowPhysicalInput=true and an already focused debuggee. User cursor movement interrupts the drag. " +
                     "For browser DOM drag use web_js_execute with synthetic drag events.",
                     SchemaBuilder.Create()
                         .AddInteger("startX", "Screen X coordinate of the drag start point", required: true)
@@ -238,9 +242,10 @@ namespace VsMcp.Extension.Tools
                         .AddInteger("steps", "Number of intermediate move steps (default: 10)")
                         .AddInteger("delayMs", "Milliseconds to wait between each step (default: 10)")
                         .AddBoolean("restoreCursor", "Restore cursor to its previous position after the drag (default: true)")
-                        .AddBoolean("blockInput", "Block user input during the drag for full isolation. Requires admin (default: false)")
+                        .AddBoolean("allowPhysicalInput", "Permit physical input only while the target already has foreground focus (default: false)")
+                        .AddBoolean("blockInput", "Deprecated. Only false is supported. User input always remains enabled.")
                         .Build()),
-                args => UiDragAsync(accessor, args));
+                args => RunInputAsync(accessor, args, InputAction.Drag));
 
             registry.Register(
                 new McpToolDefinition(
@@ -251,8 +256,8 @@ namespace VsMcp.Extension.Tools
                     "negative scrolls down (toward user). One click equals one wheel notch (WHEEL_DELTA=120). " +
                     "Set 'horizontal' to true for horizontal wheel scrolling. " +
                     "By default, when an element is given, ScrollPattern is used (no cursor movement, " +
-                    "user's mouse is not disturbed). Falls back to physical wheel events otherwise. " +
-                    "When physical events are used, the cursor is restored to its previous position. " +
+                    "user's mouse is not disturbed). Otherwise posts wheel messages to the verified target window. " +
+                    "Physical wheel fallback requires allowPhysicalInput=true. " +
                     "For scrolling a browser page use web_js_execute with window.scrollBy.",
                     SchemaBuilder.Create()
                         .AddString("automationId", "AutomationId of the UI element to scroll over")
@@ -263,34 +268,35 @@ namespace VsMcp.Extension.Tools
                         .AddBoolean("horizontal", "Send a horizontal wheel event instead of vertical (default: false)")
                         .AddBoolean("usePattern", "Try ScrollPattern first when an element is given (default: true)")
                         .AddBoolean("restoreCursor", "Restore cursor to its previous position after physical wheel events (default: true)")
-                        .AddBoolean("blockInput", "Block user input during the operation for full isolation. Requires admin (default: false)")
+                        .AddBoolean("allowPhysicalInput", "Permit physical input only while the target already has foreground focus (default: false)")
+                        .AddBoolean("blockInput", "Deprecated. Only false is supported. User input always remains enabled.")
                         .AddInteger("waitMs", "Milliseconds to wait after scrolling (default: 0)")
                         .Build()),
-                args => UiMouseWheelAsync(accessor, args));
+                args => RunInputAsync(accessor, args, InputAction.MouseWheel));
 
             registry.Register(
                 new McpToolDefinition(
                     "ui_set_value",
-                    "[Windows UIA — desktop app being debugged] Set the value of a UI element (e.g. WPF/WinForms text input) using ValuePattern. For setting an <input> value in a browser page use web_element_set_value (CSS selector) instead.",
+                    "[Windows UIA — desktop app being debugged] Replace a unique enabled, writable, non-password control by AutomationId using ValuePattern with automatic focus disabled. For setting an <input> value in a browser page use web_element_set_value (CSS selector) instead.",
                     SchemaBuilder.Create()
                         .AddString("automationId", "AutomationId of the UI element", required: true)
                         .AddString("value", "The value to set", required: true)
                         .Build()),
-                args => UiSetValueAsync(accessor, args));
+                args => RunInputAsync(accessor, args, InputAction.SetValue));
 
             registry.Register(
                 new McpToolDefinition(
                     "ui_invoke",
-                    "[Windows UIA — desktop app being debugged] Invoke the default action on a UI element (e.g. click a WPF/WinForms button) using InvokePattern only — requires AutomationId and the element must support InvokePattern. For richer click semantics (Name/coords, physical-click fallback when InvokePattern is unavailable) prefer ui_click. For browser DOM elements use web_element_click instead.",
+                    "[Windows UIA — desktop app being debugged] Invoke the default action on a UI element (e.g. click a WPF/WinForms button) using InvokePattern only — requires a unique AutomationId on an enabled non-password element. Automatic focus is disabled. For richer click semantics (Name/coords, physical-click fallback when InvokePattern is unavailable) prefer ui_click. For browser DOM elements use web_element_click instead.",
                     SchemaBuilder.Create()
                         .AddString("automationId", "AutomationId of the UI element", required: true)
                         .Build()),
-                args => UiInvokeAsync(accessor, args));
+                args => RunInputAsync(accessor, args, InputAction.Invoke));
 
             registry.Register(
                 new McpToolDefinition(
                     "ui_send_keys",
-                    "[Windows UIA — desktop app being debugged] Send keyboard input via Win32 SendInput to the debugged desktop application's foreground window. " +
+                    "[Windows UIA — desktop app being debugged] Use automationId and text for background ValuePattern replacement. Physical typing requires allowPhysicalInput=true and sends keyboard input via Win32 SendInput to the debugged desktop application's foreground window. " +
                     "Use 'keys' for key combinations (e.g. 'ctrl+f', 'alt+f4', 'shift+ctrl+s', 'enter', 'f5') " +
                     "or 'text' to type a string of characters. Modifier keys: ctrl, shift, alt, win. " +
                     "Named keys: enter, escape/esc, tab, backspace/bs, delete/del, insert/ins, home, end, " +
@@ -299,30 +305,25 @@ namespace VsMcp.Extension.Tools
                     "For typing into a browser page use web_element_set_value or web_js_execute with KeyboardEvent.",
                     SchemaBuilder.Create()
                         .AddString("keys", "Key combination or sequence to send (e.g. 'ctrl+f', 'alt+tab', 'enter', 'tab tab enter')")
-                        .AddString("text", "Text string to type character by character")
+                        .AddString("automationId", "Replace this element's complete value with text using ValuePattern (background).")
+                        .AddString("text", "Replacement text with automationId, or characters to type when physical input is allowed")
+                        .AddBoolean("allowPhysicalInput", "Required for keyboard injection. For background text replacement use ui_set_value.")
                         .AddInteger("waitMs", "Milliseconds to wait after sending keys (default: 0)")
                         .Build()),
-                args => UiSendKeysAsync(accessor, args));
+                args => RunInputAsync(accessor, args, InputAction.SendKeys));
         }
 
         #region Debuggee Window Handle
 
-        private static IntPtr GetDebuggeeWindowHandle(VsServiceAccessor accessor)
+        private static IntPtr GetDebuggeeWindowHandle(VsServiceAccessor accessor) =>
+            ResolveDebuggeeWindow(accessor).hwnd;
+
+        private static (int pid, IntPtr hwnd) ResolveDebuggeeWindow(VsServiceAccessor accessor)
         {
-            var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                .Run(() => accessor.GetDteAsync());
-
-            var debugger = dte.Debugger;
-            if (debugger.CurrentMode == dbgDebugMode.dbgDesignMode)
-                return IntPtr.Zero;
-
-            var processes = debugger.DebuggedProcesses;
-            if (processes == null || processes.Count == 0)
-                return IntPtr.Zero;
-
-            int pid = processes.Item(1).ProcessID;
-            var proc = System.Diagnostics.Process.GetProcessById(pid);
-            return proc.MainWindowHandle;
+            var pid = GetDebuggeeProcessId(accessor);
+            if (pid == 0) return (0, IntPtr.Zero);
+            using (var process = System.Diagnostics.Process.GetProcessById(pid))
+                return (pid, process.MainWindowHandle);
         }
 
         private static int GetDebuggeeProcessId(VsServiceAccessor accessor)
@@ -335,10 +336,15 @@ namespace VsMcp.Extension.Tools
                 return 0;
 
             var processes = debugger.DebuggedProcesses;
-            if (processes == null || processes.Count == 0)
+            var count = processes?.Count ?? 0;
+            if (count == 0)
                 return 0;
 
-            return processes.Item(1).ProcessID;
+            var processIds = new int[count];
+            for (var index = 0; index < count; index++)
+                processIds[index] = processes.Item(index + 1).ProcessID;
+            var selectedPid = count > 1 ? debugger.CurrentProcess?.ProcessID : null;
+            return UiInputPolicy.SelectDebuggeeProcessId(processIds, selectedPid);
         }
 
         private static AutomationElement FindFirstInProcess(int pid, Condition condition)
@@ -620,7 +626,8 @@ namespace VsMcp.Extension.Tools
             var includeOffscreen = args.Value<bool?>("includeOffscreen") ?? false;
             var ancestorAutomationId = args.Value<string>("ancestorAutomationId");
 
-            var hwnd = await accessor.RunOnUIThreadAsync(() => GetDebuggeeWindowHandle(accessor));
+            var target = await accessor.RunOnUIThreadAsync(() => ResolveDebuggeeWindow(accessor));
+            var hwnd = target.hwnd;
             if (hwnd == IntPtr.Zero)
                 return McpToolResult.Error("No debugged process found or it has no visible window. Make sure debugging is active.");
 
@@ -668,7 +675,7 @@ namespace VsMcp.Extension.Tools
                     try
                     {
                         var focused = AutomationElement.FocusedElement;
-                        if (focused != null)
+                        if (focused != null && focused.Current.ProcessId == target.pid && root.Current.ProcessId == target.pid)
                         {
                             focus = new Dictionary<string, object>
                             {
@@ -1010,11 +1017,11 @@ namespace VsMcp.Extension.Tools
             try
             {
                 if (criteria.NameMode == StringMatchMode.Regex)
-                    criteria.NameRegex = new Regex(name, RegexOptions.IgnoreCase);
+                    criteria.NameRegex = SearchRegex.Create(name, RegexOptions.IgnoreCase);
                 if (criteria.AutomationIdMode == StringMatchMode.Regex)
-                    criteria.AutomationIdRegex = new Regex(automationId, RegexOptions.IgnoreCase);
+                    criteria.AutomationIdRegex = SearchRegex.Create(automationId, RegexOptions.IgnoreCase);
                 if (criteria.ClassNameMode == StringMatchMode.Regex)
-                    criteria.ClassNameRegex = new Regex(className, RegexOptions.IgnoreCase);
+                    criteria.ClassNameRegex = SearchRegex.Create(className, RegexOptions.IgnoreCase);
             }
             catch (ArgumentException ex)
             {
@@ -1037,9 +1044,9 @@ namespace VsMcp.Extension.Tools
             var results = new List<Dictionary<string, object>>();
             var resultsLock = new object();
             var cts = new CancellationTokenSource();
+            var cancellationToken = cts.Token;
 
-            McpServer.McpRequestRouter.Log("[FindElements] starting STA search thread...");
-            var searchTask = RunOnBackgroundSTAAsync(() =>
+            bool Search()
             {
                 IEnumerable<AutomationElement> roots;
                 var pidCondition = new PropertyCondition(AutomationElement.ProcessIdProperty, pid);
@@ -1058,6 +1065,9 @@ namespace VsMcp.Extension.Tools
                     var ancestors = new List<AutomationElement>();
                     foreach (AutomationElement w in processWindows)
                     {
+                        if (cancellationToken.IsCancellationRequested)
+                            return false;
+
                         if (string.Equals(w.Current.AutomationId ?? string.Empty, ancestorAutomationId, StringComparison.Ordinal))
                         {
                             ancestors.Add(w);
@@ -1084,7 +1094,7 @@ namespace VsMcp.Extension.Tools
 
                 foreach (var root in roots)
                 {
-                    if (cts.Token.IsCancellationRequested)
+                    if (cancellationToken.IsCancellationRequested)
                         break;
 
                     lock (resultsLock)
@@ -1094,28 +1104,53 @@ namespace VsMcp.Extension.Tools
                     }
 
                     McpServer.McpRequestRouter.Log("[FindElements STA] walking root tree...");
-                    WalkAndFindElements(root, criteria, maxResults, results, resultsLock, cts.Token);
+                    WalkAndFindElements(root, criteria, maxResults, results, resultsLock, cancellationToken);
                     McpServer.McpRequestRouter.Log($"[FindElements STA] walk done, {results.Count} results so far");
                 }
 
                 McpServer.McpRequestRouter.Log($"[FindElements STA] search complete, {results.Count} total results");
                 return true;
-            });
-
-            McpServer.McpRequestRouter.Log($"[FindElements] awaiting Task.WhenAny ({UiaTimeoutSeconds}s timeout)...");
-            bool timedOut = false;
-            if (await Task.WhenAny(searchTask, Task.Delay(TimeSpan.FromSeconds(UiaTimeoutSeconds))) != searchTask)
-            {
-                // Timed out — cancel the walk and use partial results
-                cts.Cancel();
-                timedOut = true;
-                McpServer.McpRequestRouter.Log("[FindElements] TIMED OUT, cancellation requested");
             }
-            else
+
+            Task<bool> searchTask = null;
+            bool timedOut = false;
+            try
             {
-                McpServer.McpRequestRouter.Log("[FindElements] search task completed before timeout");
-                // Propagate exceptions from the search task
-                await searchTask;
+                McpServer.McpRequestRouter.Log("[FindElements] starting STA search thread...");
+                searchTask = RunOnBackgroundSTAAsync(Search);
+                McpServer.McpRequestRouter.Log($"[FindElements] awaiting Task.WhenAny ({UiaTimeoutSeconds}s timeout)...");
+
+                timedOut = await Task.WhenAny(searchTask, Task.Delay(TimeSpan.FromSeconds(UiaTimeoutSeconds))) != searchTask;
+                if (timedOut)
+                {
+                    cts.Cancel();
+                    McpServer.McpRequestRouter.Log("[FindElements] TIMED OUT, cancellation requested");
+                }
+                else
+                {
+                    McpServer.McpRequestRouter.Log("[FindElements] search task completed before timeout");
+                    await searchTask;
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return McpToolResult.Error("Regex match timed out");
+            }
+            finally
+            {
+                if (searchTask == null || (!timedOut && searchTask.IsCompleted))
+                {
+                    cts.Dispose();
+                }
+                else
+                {
+                    // A UI Automation call can outlive the timeout and still use the token.
+                    _ = searchTask.ContinueWith(completed =>
+                    {
+                        _ = completed.Exception;
+                        cts.Dispose();
+                    }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
             }
 
             List<Dictionary<string, object>> snapshot;
@@ -1213,735 +1248,6 @@ namespace VsMcp.Extension.Tools
             }
         }
 
-        private static async Task<McpToolResult> UiClickAsync(VsServiceAccessor accessor, JObject args)
-        {
-            var automationId = args.Value<string>("automationId");
-            var name = args.Value<string>("name");
-            var x = args.Value<int?>("x");
-            var y = args.Value<int?>("y");
-            var waitMs = args.Value<int?>("waitMs") ?? 0;
-            var restoreCursor = args.Value<bool?>("restoreCursor") ?? true;
-            var blockInput = args.Value<bool?>("blockInput") ?? false;
-
-            if (string.IsNullOrEmpty(automationId) && string.IsNullOrEmpty(name) && (!x.HasValue || !y.HasValue))
-                return McpToolResult.Error("Either 'automationId', 'name', or both 'x' and 'y' coordinates are required");
-
-            McpToolResult result;
-
-            if (!string.IsNullOrEmpty(automationId))
-            {
-                var condition = new PropertyCondition(AutomationElement.AutomationIdProperty, automationId);
-                result = await ClickByConditionAsync(accessor, condition, $"AutomationId '{automationId}'", automationId, restoreCursor, blockInput);
-            }
-            else if (!string.IsNullOrEmpty(name))
-            {
-                var condition = new PropertyCondition(AutomationElement.NameProperty, name);
-                result = await ClickByConditionAsync(accessor, condition, $"Name '{name}'", name, restoreCursor, blockInput);
-            }
-            else
-            {
-                // Click at screen coordinates - DTE on UI thread, P/Invoke on Task.Run
-                var hwnd = await accessor.RunOnUIThreadAsync(() => GetDebuggeeWindowHandle(accessor));
-
-                var boundsError = await Task.Run(() => ValidateCoordinatesInWindow(hwnd, x.Value, y.Value));
-                if (boundsError != null)
-                    return McpToolResult.Error(boundsError);
-
-                await Task.Run(() =>
-                {
-                    if (hwnd != IntPtr.Zero)
-                    {
-                        SetForegroundWindow(hwnd);
-                        System.Threading.Thread.Sleep(100);
-                    }
-
-                    WithBlockedInput(blockInput, () => PerformClick(x.Value, y.Value, restoreCursor));
-                });
-
-                result = McpToolResult.Success(new
-                {
-                    message = $"Clicked at screen coordinates ({x.Value}, {y.Value})",
-                    x = x.Value,
-                    y = y.Value
-                });
-            }
-
-            if (waitMs > 0 && !result.IsError)
-                await Task.Delay(Math.Min(waitMs, 10000));
-
-            return result;
-        }
-
-        private static async Task<McpToolResult> ClickByConditionAsync(
-            VsServiceAccessor accessor, Condition condition, string description, string identifier,
-            bool restoreCursor, bool blockInput)
-        {
-            var pid = await accessor.RunOnUIThreadAsync(() => GetDebuggeeProcessId(accessor));
-            if (pid == 0)
-                return McpToolResult.Error("No debugged process found. Make sure debugging is active.");
-
-            try
-            {
-                return await RunUiaWithTimeoutAsync(() =>
-                {
-                    var element = FindFirstInProcess(pid, condition);
-
-                    if (element == null)
-                        return McpToolResult.Error($"Element with {description} not found");
-
-                    // Try InvokePattern first
-                    if (element.TryGetCurrentPattern(InvokePattern.Pattern, out object invokeObj))
-                    {
-                        ((InvokePattern)invokeObj).Invoke();
-                        return McpToolResult.Success(new
-                        {
-                            message = $"Clicked element with {description} using InvokePattern",
-                            identifier
-                        });
-                    }
-
-                    // Fall back to clicking at the center of the element's bounding rectangle
-                    var bounds = element.Current.BoundingRectangle;
-                    if (!bounds.IsEmpty)
-                    {
-                        int clickX = (int)(bounds.X + bounds.Width / 2);
-                        int clickY = (int)(bounds.Y + bounds.Height / 2);
-
-                        // Validate coordinates are within the debuggee window
-                        var proc = System.Diagnostics.Process.GetProcessById(pid);
-                        var mainHwnd = proc.MainWindowHandle;
-                        var boundsError = ValidateCoordinatesInWindow(mainHwnd, clickX, clickY);
-                        if (boundsError != null)
-                            return McpToolResult.Error(boundsError);
-
-                        WithBlockedInput(blockInput, () => PerformClick(clickX, clickY, restoreCursor));
-                        return McpToolResult.Success(new
-                        {
-                            message = $"Clicked element with {description} at ({clickX}, {clickY})",
-                            identifier,
-                            clickX,
-                            clickY
-                        });
-                    }
-
-                    return McpToolResult.Error($"Element with {description} does not support InvokePattern and has no bounding rectangle");
-                });
-            }
-            catch (TimeoutException ex)
-            {
-                return McpToolResult.Error(ex.Message);
-            }
-        }
-
-        private static async Task<McpToolResult> UiSetValueAsync(VsServiceAccessor accessor, JObject args)
-        {
-            var automationId = args.Value<string>("automationId");
-            var value = args.Value<string>("value");
-
-            if (string.IsNullOrEmpty(automationId))
-                return McpToolResult.Error("Parameter 'automationId' is required");
-            if (value == null)
-                return McpToolResult.Error("Parameter 'value' is required");
-
-            var pid = await accessor.RunOnUIThreadAsync(() => GetDebuggeeProcessId(accessor));
-            if (pid == 0)
-                return McpToolResult.Error("No debugged process found. Make sure debugging is active.");
-
-            try
-            {
-                return await RunUiaWithTimeoutAsync(() =>
-                {
-                    var condition = new PropertyCondition(AutomationElement.AutomationIdProperty, automationId);
-                    var element = FindFirstInProcess(pid, condition);
-
-                    if (element == null)
-                        return McpToolResult.Error($"Element with AutomationId '{automationId}' not found");
-
-                    if (!element.TryGetCurrentPattern(ValuePattern.Pattern, out object patternObj))
-                        return McpToolResult.Error($"Element '{automationId}' does not support ValuePattern");
-
-                    var valuePattern = (ValuePattern)patternObj;
-                    if (valuePattern.Current.IsReadOnly)
-                        return McpToolResult.Error($"Element '{automationId}' is read-only");
-
-                    valuePattern.SetValue(value);
-                    return McpToolResult.Success(new
-                    {
-                        message = $"Set value of '{automationId}' to '{value}'",
-                        automationId,
-                        value
-                    });
-                });
-            }
-            catch (TimeoutException ex)
-            {
-                return McpToolResult.Error(ex.Message);
-            }
-        }
-
-        private static async Task<McpToolResult> UiInvokeAsync(VsServiceAccessor accessor, JObject args)
-        {
-            var automationId = args.Value<string>("automationId");
-            if (string.IsNullOrEmpty(automationId))
-                return McpToolResult.Error("Parameter 'automationId' is required");
-
-            var pid = await accessor.RunOnUIThreadAsync(() => GetDebuggeeProcessId(accessor));
-            if (pid == 0)
-                return McpToolResult.Error("No debugged process found. Make sure debugging is active.");
-
-            try
-            {
-                return await RunUiaWithTimeoutAsync(() =>
-                {
-                    var condition = new PropertyCondition(AutomationElement.AutomationIdProperty, automationId);
-                    var element = FindFirstInProcess(pid, condition);
-
-                    if (element == null)
-                        return McpToolResult.Error($"Element with AutomationId '{automationId}' not found");
-
-                    if (!element.TryGetCurrentPattern(InvokePattern.Pattern, out object patternObj))
-                        return McpToolResult.Error($"Element '{automationId}' does not support InvokePattern");
-
-                    ((InvokePattern)patternObj).Invoke();
-                    return McpToolResult.Success(new
-                    {
-                        message = $"Invoked element '{automationId}'",
-                        automationId
-                    });
-                });
-            }
-            catch (TimeoutException ex)
-            {
-                return McpToolResult.Error(ex.Message);
-            }
-        }
-
-        private static async Task<McpToolResult> UiDoubleClickAsync(VsServiceAccessor accessor, JObject args)
-        {
-            var automationId = args.Value<string>("automationId");
-            var name = args.Value<string>("name");
-            var x = args.Value<int?>("x");
-            var y = args.Value<int?>("y");
-            var waitMs = args.Value<int?>("waitMs") ?? 0;
-            var restoreCursor = args.Value<bool?>("restoreCursor") ?? true;
-            var blockInput = args.Value<bool?>("blockInput") ?? false;
-
-            if (string.IsNullOrEmpty(automationId) && string.IsNullOrEmpty(name) && (!x.HasValue || !y.HasValue))
-                return McpToolResult.Error("Either 'automationId', 'name', or both 'x' and 'y' coordinates are required");
-
-            int clickX, clickY;
-
-            if (!string.IsNullOrEmpty(automationId) || !string.IsNullOrEmpty(name))
-            {
-                try
-                {
-                    var coords = await ResolveElementCoordinatesAsync(accessor, automationId, name);
-                    if (coords == null)
-                    {
-                        var desc = !string.IsNullOrEmpty(automationId)
-                            ? $"AutomationId '{automationId}'"
-                            : $"Name '{name}'";
-                        return McpToolResult.Error($"Element with {desc} not found or has no bounding rectangle. Make sure debugging is active.");
-                    }
-                    clickX = coords.Value.x;
-                    clickY = coords.Value.y;
-                }
-                catch (TimeoutException ex)
-                {
-                    return McpToolResult.Error(ex.Message);
-                }
-            }
-            else
-            {
-                clickX = x.Value;
-                clickY = y.Value;
-            }
-
-            var hwnd = await accessor.RunOnUIThreadAsync(() => GetDebuggeeWindowHandle(accessor));
-
-            var boundsError = await Task.Run(() => ValidateCoordinatesInWindow(hwnd, clickX, clickY));
-            if (boundsError != null)
-                return McpToolResult.Error(boundsError);
-
-            await Task.Run(() =>
-            {
-                if (hwnd != IntPtr.Zero)
-                {
-                    SetForegroundWindow(hwnd);
-                    System.Threading.Thread.Sleep(100);
-                }
-
-                WithBlockedInput(blockInput, () => PerformDoubleClick(clickX, clickY, restoreCursor));
-            });
-
-            var result = McpToolResult.Success(new
-            {
-                message = $"Double-clicked at ({clickX}, {clickY})",
-                x = clickX,
-                y = clickY
-            });
-
-            if (waitMs > 0)
-                await Task.Delay(Math.Min(waitMs, 10000));
-
-            return result;
-        }
-
-        private static async Task<McpToolResult> UiRightClickAsync(VsServiceAccessor accessor, JObject args)
-        {
-            var automationId = args.Value<string>("automationId");
-            var name = args.Value<string>("name");
-            var x = args.Value<int?>("x");
-            var y = args.Value<int?>("y");
-            var waitMs = args.Value<int?>("waitMs") ?? 0;
-            var restoreCursor = args.Value<bool?>("restoreCursor") ?? true;
-            var blockInput = args.Value<bool?>("blockInput") ?? false;
-
-            if (string.IsNullOrEmpty(automationId) && string.IsNullOrEmpty(name) && (!x.HasValue || !y.HasValue))
-                return McpToolResult.Error("Either 'automationId', 'name', or both 'x' and 'y' coordinates are required");
-
-            int clickX, clickY;
-
-            if (!string.IsNullOrEmpty(automationId) || !string.IsNullOrEmpty(name))
-            {
-                try
-                {
-                    var coords = await ResolveElementCoordinatesAsync(accessor, automationId, name);
-                    if (coords == null)
-                    {
-                        var desc = !string.IsNullOrEmpty(automationId)
-                            ? $"AutomationId '{automationId}'"
-                            : $"Name '{name}'";
-                        return McpToolResult.Error($"Element with {desc} not found or has no bounding rectangle. Make sure debugging is active.");
-                    }
-                    clickX = coords.Value.x;
-                    clickY = coords.Value.y;
-                }
-                catch (TimeoutException ex)
-                {
-                    return McpToolResult.Error(ex.Message);
-                }
-            }
-            else
-            {
-                clickX = x.Value;
-                clickY = y.Value;
-            }
-
-            var hwnd = await accessor.RunOnUIThreadAsync(() => GetDebuggeeWindowHandle(accessor));
-
-            var boundsError = await Task.Run(() => ValidateCoordinatesInWindow(hwnd, clickX, clickY));
-            if (boundsError != null)
-                return McpToolResult.Error(boundsError);
-
-            await Task.Run(() =>
-            {
-                if (hwnd != IntPtr.Zero)
-                {
-                    SetForegroundWindow(hwnd);
-                    System.Threading.Thread.Sleep(100);
-                }
-
-                WithBlockedInput(blockInput, () => PerformRightClick(clickX, clickY, restoreCursor));
-            });
-
-            var result = McpToolResult.Success(new
-            {
-                message = $"Right-clicked at ({clickX}, {clickY})",
-                x = clickX,
-                y = clickY
-            });
-
-            if (waitMs > 0)
-                await Task.Delay(Math.Min(waitMs, 10000));
-
-            return result;
-        }
-
-        private static async Task<McpToolResult> UiDragAsync(VsServiceAccessor accessor, JObject args)
-        {
-            var startX = args.Value<int>("startX");
-            var startY = args.Value<int>("startY");
-            var endX = args.Value<int>("endX");
-            var endY = args.Value<int>("endY");
-            var steps = args.Value<int?>("steps") ?? 10;
-            var delayMs = args.Value<int?>("delayMs") ?? 10;
-            var restoreCursor = args.Value<bool?>("restoreCursor") ?? true;
-            var blockInput = args.Value<bool?>("blockInput") ?? false;
-
-            if (steps < 1) steps = 1;
-            if (steps > 100) steps = 100;
-            if (delayMs < 1) delayMs = 1;
-            if (delayMs > 1000) delayMs = 1000;
-
-            var hwnd = await accessor.RunOnUIThreadAsync(() => GetDebuggeeWindowHandle(accessor));
-
-            // Validate both start and end coordinates
-            var startError = await Task.Run(() => ValidateCoordinatesInWindow(hwnd, startX, startY));
-            if (startError != null)
-                return McpToolResult.Error(startError);
-
-            var endError = await Task.Run(() => ValidateCoordinatesInWindow(hwnd, endX, endY));
-            if (endError != null)
-                return McpToolResult.Error(endError);
-
-            await Task.Run(() =>
-            {
-                if (hwnd != IntPtr.Zero)
-                {
-                    SetForegroundWindow(hwnd);
-                    System.Threading.Thread.Sleep(100);
-                }
-
-                WithBlockedInput(blockInput, () => PerformDrag(startX, startY, endX, endY, steps, delayMs, restoreCursor));
-            });
-
-            return McpToolResult.Success(new
-            {
-                message = $"Dragged from ({startX}, {startY}) to ({endX}, {endY})",
-                startX,
-                startY,
-                endX,
-                endY,
-                steps,
-                delayMs
-            });
-        }
-
-        private static async Task<McpToolResult> UiMouseWheelAsync(VsServiceAccessor accessor, JObject args)
-        {
-            var automationId = args.Value<string>("automationId");
-            var name = args.Value<string>("name");
-            var x = args.Value<int?>("x");
-            var y = args.Value<int?>("y");
-            var clicks = args.Value<int?>("clicks") ?? -3;
-            var horizontal = args.Value<bool?>("horizontal") ?? false;
-            var usePattern = args.Value<bool?>("usePattern") ?? true;
-            var restoreCursor = args.Value<bool?>("restoreCursor") ?? true;
-            var blockInput = args.Value<bool?>("blockInput") ?? false;
-            var waitMs = args.Value<int?>("waitMs") ?? 0;
-
-            if (clicks == 0)
-                return McpToolResult.Error("Parameter 'clicks' must be non-zero");
-
-            bool hasElementArg = !string.IsNullOrEmpty(automationId) || !string.IsNullOrEmpty(name);
-            string positionDescription = null;
-
-            // Try ScrollPattern first when an element is provided.
-            if (hasElementArg && usePattern)
-            {
-                var pid = await accessor.RunOnUIThreadAsync(() => GetDebuggeeProcessId(accessor));
-                if (pid == 0)
-                    return McpToolResult.Error("No debugged process found. Make sure debugging is active.");
-
-                var patternResult = await RunUiaWithTimeoutAsync(() =>
-                {
-                    Condition condition = !string.IsNullOrEmpty(automationId)
-                        ? (Condition)new PropertyCondition(AutomationElement.AutomationIdProperty, automationId)
-                        : new PropertyCondition(AutomationElement.NameProperty, name);
-                    var element = FindFirstInProcess(pid, condition);
-                    if (element == null)
-                        return (found: false, scrolled: false);
-
-                    bool scrolled = TryScrollWithPattern(element, clicks, horizontal);
-                    return (found: true, scrolled: scrolled);
-                });
-
-                if (!patternResult.found)
-                {
-                    var idDesc = !string.IsNullOrEmpty(automationId)
-                        ? $"AutomationId '{automationId}'"
-                        : $"Name '{name}'";
-                    return McpToolResult.Error($"Element with {idDesc} not found");
-                }
-
-                if (patternResult.scrolled)
-                {
-                    if (waitMs > 0)
-                        await Task.Delay(Math.Min(waitMs, 10000));
-
-                    var axis = horizontal ? "horizontal" : "vertical";
-                    var idStr = !string.IsNullOrEmpty(automationId) ? automationId : name;
-                    return McpToolResult.Success(new
-                    {
-                        message = $"Scrolled {axis} {clicks} click(s) on '{idStr}' via ScrollPattern (cursor not moved)",
-                        method = "ScrollPattern",
-                        clicks,
-                        horizontal
-                    });
-                }
-                // Pattern not supported -> fall through to physical wheel events.
-            }
-
-            int targetX;
-            int targetY;
-
-            if (hasElementArg)
-            {
-                var coords = await ResolveElementCoordinatesAsync(accessor, automationId, name);
-                if (coords == null)
-                {
-                    var idDesc = !string.IsNullOrEmpty(automationId)
-                        ? $"AutomationId '{automationId}'"
-                        : $"Name '{name}'";
-                    return McpToolResult.Error($"Element with {idDesc} not found or has no bounding rectangle");
-                }
-                targetX = coords.Value.x;
-                targetY = coords.Value.y;
-                positionDescription = !string.IsNullOrEmpty(automationId)
-                    ? $"element '{automationId}'"
-                    : $"element '{name}'";
-            }
-            else if (x.HasValue && y.HasValue)
-            {
-                targetX = x.Value;
-                targetY = y.Value;
-                positionDescription = $"({targetX}, {targetY})";
-            }
-            else
-            {
-                return McpToolResult.Error("Either 'automationId', 'name', or both 'x' and 'y' coordinates are required");
-            }
-
-            var hwnd = await accessor.RunOnUIThreadAsync(() => GetDebuggeeWindowHandle(accessor));
-            var debuggeePid = await accessor.RunOnUIThreadAsync(() => GetDebuggeeProcessId(accessor));
-
-            var boundsError = await Task.Run(() => ValidateCoordinatesInWindow(hwnd, targetX, targetY));
-            if (boundsError != null)
-                return McpToolResult.Error(boundsError);
-
-            // Try PostMessage WM_MOUSEWHEEL first — this delivers the wheel without ever moving the cursor.
-            // WPF reads the position from lParam, so this works for WPF-based debuggees.
-            var posted = await Task.Run(() =>
-            {
-                var targetHwnd = WithDpiAwareness(() => FindHwndAtPoint(targetX, targetY, debuggeePid));
-                if (targetHwnd == IntPtr.Zero)
-                    return false;
-                int total = 0;
-                int step = clicks > 0 ? 1 : -1;
-                int abs = Math.Abs(clicks);
-                for (int i = 0; i < abs; i++)
-                {
-                    if (!TryPostWheelMessage(targetHwnd, targetX, targetY, step, horizontal))
-                        return total > 0;
-                    total++;
-                }
-                return total == abs;
-            });
-
-            if (posted)
-            {
-                if (waitMs > 0)
-                    await Task.Delay(Math.Min(waitMs, 10000));
-
-                var axisP = horizontal ? "horizontal" : "vertical";
-                return McpToolResult.Success(new
-                {
-                    message = $"Scrolled {axisP} wheel {clicks} click(s) over {positionDescription} via PostMessage (cursor not moved)",
-                    method = "PostMessageWheel",
-                    x = targetX,
-                    y = targetY,
-                    clicks,
-                    horizontal
-                });
-            }
-
-            await Task.Run(() =>
-            {
-                if (hwnd != IntPtr.Zero)
-                {
-                    SetForegroundWindow(hwnd);
-                    System.Threading.Thread.Sleep(100);
-                }
-
-                WithBlockedInput(blockInput, () => PerformWheel(targetX, targetY, clicks, horizontal, restoreCursor));
-            });
-
-            if (waitMs > 0)
-                await Task.Delay(Math.Min(waitMs, 10000));
-
-            var axisName = horizontal ? "horizontal" : "vertical";
-            return McpToolResult.Success(new
-            {
-                message = $"Scrolled {axisName} wheel {clicks} click(s) over {positionDescription} (physical events)",
-                method = "PhysicalWheel",
-                x = targetX,
-                y = targetY,
-                clicks,
-                horizontal,
-                cursorRestored = restoreCursor
-            });
-        }
-
-        private static async Task<McpToolResult> UiSendKeysAsync(VsServiceAccessor accessor, JObject args)
-        {
-            var keys = args.Value<string>("keys");
-            var text = args.Value<string>("text");
-            var waitMs = args.Value<int?>("waitMs") ?? 0;
-
-            if (string.IsNullOrEmpty(keys) && string.IsNullOrEmpty(text))
-                return McpToolResult.Error("Either 'keys' or 'text' must be provided");
-
-            var hwnd = await accessor.RunOnUIThreadAsync(() => GetDebuggeeWindowHandle(accessor));
-            if (hwnd == IntPtr.Zero)
-                return McpToolResult.Error("No debugged process found or it has no visible window. Make sure debugging is active.");
-
-            string description;
-
-            await Task.Run(() =>
-            {
-                SetForegroundWindow(hwnd);
-                System.Threading.Thread.Sleep(100);
-            });
-
-            if (!string.IsNullOrEmpty(text))
-            {
-                // Type text character by character
-                await Task.Run(() =>
-                {
-                    foreach (char ch in text)
-                    {
-                        SendCharacter(ch);
-                        System.Threading.Thread.Sleep(10);
-                    }
-                });
-                description = $"Typed text: \"{text}\"";
-            }
-            else
-            {
-                // Parse and send key combinations/sequences
-                // Split by spaces for sequences like "tab tab enter"
-                var keySequence = keys.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                var sentKeys = new List<string>();
-
-                await Task.Run(() =>
-                {
-                    foreach (var keyCombo in keySequence)
-                    {
-                        SendKeyCombo(keyCombo);
-                        sentKeys.Add(keyCombo);
-                        if (keySequence.Length > 1)
-                            System.Threading.Thread.Sleep(30);
-                    }
-                });
-                description = $"Sent keys: {string.Join(" ", sentKeys)}";
-            }
-
-            if (waitMs > 0)
-                await Task.Delay(Math.Min(waitMs, 10000));
-
-            return McpToolResult.Success(new
-            {
-                message = description
-            });
-        }
-
-        /// <summary>
-        /// Sends a single character using SendInput.
-        /// Uses VkKeyScan to map the character to a virtual key code.
-        /// </summary>
-        private static void SendCharacter(char ch)
-        {
-            short vkResult = VkKeyScan(ch);
-            if (vkResult == -1)
-            {
-                // Character not mappable, skip
-                return;
-            }
-
-            byte vk = (byte)(vkResult & 0xFF);
-            byte shiftState = (byte)((vkResult >> 8) & 0xFF);
-
-            var inputs = new List<INPUT>();
-
-            // Press modifiers if needed
-            if ((shiftState & 1) != 0) // Shift
-                inputs.Add(MakeKeyInput(VK_SHIFT, false));
-            if ((shiftState & 2) != 0) // Ctrl
-                inputs.Add(MakeKeyInput(VK_CONTROL, false));
-            if ((shiftState & 4) != 0) // Alt
-                inputs.Add(MakeKeyInput(VK_MENU, false));
-
-            // Key down + up
-            inputs.Add(MakeKeyInput(vk, false));
-            inputs.Add(MakeKeyInput(vk, true));
-
-            // Release modifiers
-            if ((shiftState & 4) != 0)
-                inputs.Add(MakeKeyInput(VK_MENU, true));
-            if ((shiftState & 2) != 0)
-                inputs.Add(MakeKeyInput(VK_CONTROL, true));
-            if ((shiftState & 1) != 0)
-                inputs.Add(MakeKeyInput(VK_SHIFT, true));
-
-            var inputArray = inputs.ToArray();
-            SendInput((uint)inputArray.Length, inputArray, Marshal.SizeOf(typeof(INPUT)));
-        }
-
-        /// <summary>
-        /// Sends a key combination like "ctrl+f", "alt+f4", "shift+ctrl+s", or a single key like "enter".
-        /// </summary>
-        private static void SendKeyCombo(string combo)
-        {
-            var parts = combo.Split(new[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
-
-            var modifiers = new List<ushort>();
-            ushort mainKey = 0;
-
-            foreach (var part in parts)
-            {
-                var p = part.Trim().ToLowerInvariant();
-                if (p == "ctrl" || p == "control")
-                    modifiers.Add(VK_CONTROL);
-                else if (p == "shift")
-                    modifiers.Add(VK_SHIFT);
-                else if (p == "alt")
-                    modifiers.Add(VK_MENU);
-                else if (p == "win" || p == "windows")
-                    modifiers.Add(VK_LWIN);
-                else if (NamedKeys.TryGetValue(p, out ushort namedVk))
-                    mainKey = namedVk;
-                else if (p.Length == 1)
-                {
-                    // Single character — map to virtual key
-                    char ch = char.ToUpperInvariant(p[0]);
-                    if (ch >= 'A' && ch <= 'Z')
-                        mainKey = (ushort)ch; // VK_A..VK_Z match ASCII
-                    else if (ch >= '0' && ch <= '9')
-                        mainKey = (ushort)ch; // VK_0..VK_9 match ASCII
-                    else
-                    {
-                        short vk = VkKeyScan(p[0]);
-                        if (vk != -1)
-                            mainKey = (ushort)(vk & 0xFF);
-                    }
-                }
-            }
-
-            if (mainKey == 0 && modifiers.Count == 0)
-                return;
-
-            var inputs = new List<INPUT>();
-
-            // Press modifiers
-            foreach (var mod in modifiers)
-                inputs.Add(MakeKeyInput(mod, false));
-
-            // Press and release main key
-            if (mainKey != 0)
-            {
-                inputs.Add(MakeKeyInput(mainKey, false));
-                inputs.Add(MakeKeyInput(mainKey, true));
-            }
-
-            // Release modifiers in reverse order
-            for (int i = modifiers.Count - 1; i >= 0; i--)
-                inputs.Add(MakeKeyInput(modifiers[i], true));
-
-            var inputArray = inputs.ToArray();
-            SendInput((uint)inputArray.Length, inputArray, Marshal.SizeOf(typeof(INPUT)));
-        }
-
         private static INPUT MakeKeyInput(ushort vk, bool keyUp)
         {
             var scan = (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC);
@@ -1982,275 +1288,6 @@ namespace VsMcp.Extension.Tools
                 if (prev != IntPtr.Zero)
                     SetThreadDpiAwarenessContext(prev);
             }
-        }
-
-        private static void WithDpiAwareness(Action action)
-        {
-            var prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            try
-            {
-                action();
-            }
-            finally
-            {
-                if (prev != IntPtr.Zero)
-                    SetThreadDpiAwarenessContext(prev);
-            }
-        }
-
-        private static string ValidateCoordinatesInWindow(IntPtr hwnd, int x, int y)
-        {
-            if (hwnd == IntPtr.Zero)
-                return null; // No window to validate against
-
-            return WithDpiAwareness(() =>
-            {
-                if (!GetWindowRect(hwnd, out RECT rect))
-                    return null; // Can't get rect, skip validation
-
-                if (x >= rect.Left && x <= rect.Right && y >= rect.Top && y <= rect.Bottom)
-                    return (string)null; // Inside window bounds
-
-                return $"Coordinates ({x}, {y}) are outside the debugged application's window bounds ({rect.Left},{rect.Top} - {rect.Right},{rect.Bottom}). Click was not performed to prevent interacting with unintended applications.";
-            });
-        }
-
-        private static void WithBlockedInput(bool block, Action action)
-        {
-            if (!block)
-            {
-                action();
-                return;
-            }
-
-            bool blocked = BlockInput(true);
-            try
-            {
-                action();
-            }
-            finally
-            {
-                if (blocked)
-                    BlockInput(false);
-            }
-        }
-
-        private static void WithCursorRestore(bool restore, Action action)
-        {
-            if (!restore)
-            {
-                action();
-                return;
-            }
-
-            POINT saved;
-            bool gotPos = GetCursorPos(out saved);
-            try
-            {
-                action();
-            }
-            finally
-            {
-                if (gotPos)
-                    WithDpiAwareness(() => SetCursorPos(saved.X, saved.Y));
-            }
-        }
-
-        private static void PerformClick(int x, int y, bool restoreCursor = false)
-        {
-            WithCursorRestore(restoreCursor, () => WithDpiAwareness(() =>
-            {
-                SetCursorPos(x, y);
-                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-            }));
-        }
-
-        private static void PerformDoubleClick(int x, int y, bool restoreCursor = false)
-        {
-            WithCursorRestore(restoreCursor, () => WithDpiAwareness(() =>
-            {
-                SetCursorPos(x, y);
-                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-            }));
-        }
-
-        private static void PerformRightClick(int x, int y, bool restoreCursor = false)
-        {
-            WithCursorRestore(restoreCursor, () => WithDpiAwareness(() =>
-            {
-                SetCursorPos(x, y);
-                mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, UIntPtr.Zero);
-                mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, UIntPtr.Zero);
-            }));
-        }
-
-        private static IntPtr FindHwndAtPoint(int x, int y, int debuggeePid)
-        {
-            var pt = new POINT { X = x, Y = y };
-            var hwnd = WindowFromPoint(pt);
-            if (hwnd == IntPtr.Zero)
-                return IntPtr.Zero;
-            // Make sure the window belongs to the debuggee process; otherwise we'd post messages
-            // into the user's other apps. Walk to the top-level if needed.
-            GetWindowThreadProcessId(hwnd, out uint pid);
-            if (debuggeePid > 0 && pid != (uint)debuggeePid)
-                return IntPtr.Zero;
-            return hwnd;
-        }
-
-        private static IntPtr MakeLParam(int low, int high)
-        {
-            return (IntPtr)((high << 16) | (low & 0xFFFF));
-        }
-
-        private static IntPtr MakeWheelWParam(int delta, ushort keyState)
-        {
-            return (IntPtr)((delta << 16) | keyState);
-        }
-
-        private static bool TryPostWheelMessage(IntPtr hwnd, int screenX, int screenY, int clicks, bool horizontal)
-        {
-            if (hwnd == IntPtr.Zero)
-                return false;
-            int delta = clicks * WHEEL_DELTA;
-            uint msg = horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL;
-            // WM_MOUSEWHEEL lParam carries SCREEN coordinates (unlike WM_LBUTTONDOWN which is client).
-            var wParam = MakeWheelWParam(delta, 0);
-            var lParam = MakeLParam(screenX, screenY);
-            return PostMessage(hwnd, msg, wParam, lParam);
-        }
-
-        private static void PerformWheel(int x, int y, int clicks, bool horizontal, bool restoreCursor = false)
-        {
-            WithCursorRestore(restoreCursor, () => WithDpiAwareness(() =>
-            {
-                SetCursorPos(x, y);
-                System.Threading.Thread.Sleep(20);
-                int delta = clicks * WHEEL_DELTA;
-                uint flags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
-                mouse_event(flags, 0, 0, unchecked((uint)delta), UIntPtr.Zero);
-            }));
-        }
-
-        private static void PerformDrag(int startX, int startY, int endX, int endY, int steps, int delayMs, bool restoreCursor = false)
-        {
-            WithCursorRestore(restoreCursor, () => WithDpiAwareness(() =>
-            {
-                SetCursorPos(startX, startY);
-                System.Threading.Thread.Sleep(50);
-                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-                System.Threading.Thread.Sleep(100);
-
-                for (int i = 1; i <= steps; i++)
-                {
-                    int x = startX + (endX - startX) * i / steps;
-                    int y = startY + (endY - startY) * i / steps;
-                    SetCursorPos(x, y);
-                    System.Threading.Thread.Sleep(delayMs);
-                }
-
-                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-            }));
-        }
-
-        private static AutomationElement FindScrollPatternProvider(AutomationElement element)
-        {
-            var current = element;
-            while (current != null)
-            {
-                if (current.TryGetCurrentPattern(ScrollPattern.Pattern, out _))
-                    return current;
-                try
-                {
-                    current = TreeWalker.ControlViewWalker.GetParent(current);
-                }
-                catch
-                {
-                    return null;
-                }
-            }
-            return null;
-        }
-
-        private static bool TryScrollWithPattern(AutomationElement element, int clicks, bool horizontal)
-        {
-            var provider = FindScrollPatternProvider(element);
-            if (provider == null)
-                return false;
-
-            if (!provider.TryGetCurrentPattern(ScrollPattern.Pattern, out object obj))
-                return false;
-            var scrollPattern = (ScrollPattern)obj;
-
-            // clicks > 0 means "scroll up/left" -> SmallDecrement
-            // clicks < 0 means "scroll down/right" -> SmallIncrement
-            ScrollAmount h = ScrollAmount.NoAmount;
-            ScrollAmount v = ScrollAmount.NoAmount;
-            int count = Math.Abs(clicks);
-
-            if (horizontal)
-            {
-                if (!scrollPattern.Current.HorizontallyScrollable)
-                    return false;
-                h = clicks > 0 ? ScrollAmount.SmallDecrement : ScrollAmount.SmallIncrement;
-            }
-            else
-            {
-                if (!scrollPattern.Current.VerticallyScrollable)
-                    return false;
-                v = clicks > 0 ? ScrollAmount.SmallDecrement : ScrollAmount.SmallIncrement;
-            }
-
-            for (int i = 0; i < count; i++)
-            {
-                try
-                {
-                    scrollPattern.Scroll(h, v);
-                }
-                catch (InvalidOperationException)
-                {
-                    // Reached end of scroll range
-                    return i > 0;
-                }
-            }
-            return true;
-        }
-
-        private static async Task<(int x, int y)?> ResolveElementCoordinatesAsync(
-            VsServiceAccessor accessor, string automationId, string name)
-        {
-            var pid = await accessor.RunOnUIThreadAsync(() => GetDebuggeeProcessId(accessor));
-            if (pid == 0)
-                return null;
-
-            return await RunUiaWithTimeoutAsync(() =>
-            {
-                AutomationElement element = null;
-
-                if (!string.IsNullOrEmpty(automationId))
-                {
-                    var condition = new PropertyCondition(AutomationElement.AutomationIdProperty, automationId);
-                    element = FindFirstInProcess(pid, condition);
-                }
-                else if (!string.IsNullOrEmpty(name))
-                {
-                    var condition = new PropertyCondition(AutomationElement.NameProperty, name);
-                    element = FindFirstInProcess(pid, condition);
-                }
-
-                if (element == null)
-                    return ((int, int)?)null;
-
-                var bounds = element.Current.BoundingRectangle;
-                if (bounds.IsEmpty)
-                    return null;
-
-                return ((int)(bounds.X + bounds.Width / 2), (int)(bounds.Y + bounds.Height / 2));
-            });
         }
 
         private static Dictionary<string, object> BuildElementInfo(AutomationElement element)
@@ -2540,7 +1577,7 @@ namespace VsMcp.Extension.Tools
                 }
                 return true;
             }
-            catch
+            catch (Exception ex) when (!(ex is RegexMatchTimeoutException))
             {
                 return false;
             }
@@ -2598,7 +1635,7 @@ namespace VsMcp.Extension.Tools
                     child = TreeWalker.ControlViewWalker.GetNextSibling(child);
                 }
             }
-            catch { }
+            catch (Exception ex) when (!(ex is RegexMatchTimeoutException)) { }
         }
 
         private static ControlType ParseControlType(string controlTypeName)

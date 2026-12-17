@@ -14,152 +14,6 @@ namespace VsMcp.Extension.Tools
 {
     public static class GeneralTools
     {
-        private static readonly Dictionary<string, string> ToolCategories = new Dictionary<string, string>
-        {
-            // General
-            { "execute_command", "General" },
-            { "get_status", "General" },
-            { "get_help", "General" },
-            { "focus_guard_get", "General" },
-            { "focus_guard_set", "General" },
-            { "focus_guard_audit_read", "General" },
-            { "focus_guard_audit_clear", "General" },
-            // Solution
-            { "solution_open", "Solution" },
-            { "solution_close", "Solution" },
-            { "solution_info", "Solution" },
-            // Project
-            { "project_list", "Project" },
-            { "project_info", "Project" },
-            // Build
-            { "build_solution", "Build" },
-            { "build_project", "Build" },
-            { "clean", "Build" },
-            { "rebuild", "Build" },
-            { "get_build_errors", "Build" },
-            // Editor
-            { "file_open", "Editor" },
-            { "file_close", "Editor" },
-            { "file_read", "Editor" },
-            { "file_write", "Editor" },
-            { "file_edit", "Editor" },
-            { "get_active_document", "Editor" },
-            { "find_in_files", "Editor" },
-            // Debugger
-            { "debug_start", "Debugger" },
-            { "debug_stop", "Debugger" },
-            { "debug_restart", "Debugger" },
-            { "debug_attach", "Debugger" },
-            { "debug_break", "Debugger" },
-            { "debug_continue", "Debugger" },
-            { "debug_step", "Debugger" },
-            { "debug_get_callstack", "Debugger" },
-            { "debug_get_locals", "Debugger" },
-            { "debug_get_threads", "Debugger" },
-            { "debug_get_mode", "Debugger" },
-            { "debug_evaluate", "Debugger" },
-            // Breakpoint
-            { "breakpoint_set", "Breakpoint" },
-            { "breakpoint_remove", "Breakpoint" },
-            { "breakpoint_list", "Breakpoint" },
-            { "breakpoint_enable", "Breakpoint" },
-            // Watch
-            { "watch_add", "Watch" },
-            { "watch_remove", "Watch" },
-            { "watch_list", "Watch" },
-            // Thread
-            { "thread_switch", "Thread" },
-            { "thread_set_frozen", "Thread" },
-            { "thread_get_callstack", "Thread" },
-            // Process
-            { "process_list_debugged", "Process" },
-            { "process_list_local", "Process" },
-            { "process_detach", "Process" },
-            { "process_terminate", "Process" },
-            // Immediate Window
-            { "immediate_execute", "Immediate" },
-            // Module
-            { "module_list", "Module" },
-            // CPU Register
-            { "register_list", "Register" },
-            { "register_get", "Register" },
-            // Exception Settings
-            { "exception_settings_get", "Exception" },
-            { "exception_settings_set", "Exception" },
-            // Memory
-            { "memory_read", "Memory" },
-            // Parallel Debug
-            { "parallel_stacks", "Parallel" },
-            { "parallel_watch", "Parallel" },
-            { "parallel_tasks_list", "Parallel" },
-            // Diagnostics
-            { "diagnostics_binding_errors", "Diagnostics" },
-            // Output
-            { "output_write", "Output" },
-            { "output_read", "Output" },
-            { "error_list_get", "Output" },
-            // UI Automation
-            { "ui_capture_window", "UI" },
-            { "ui_capture_region", "UI" },
-            { "ui_snapshot", "UI" },
-            { "ui_get_tree", "UI" },
-            { "ui_find_elements", "UI" },
-            { "ui_get_element", "UI" },
-            { "ui_click", "UI" },
-            { "ui_double_click", "UI" },
-            { "ui_right_click", "UI" },
-            { "ui_drag", "UI" },
-            { "ui_mouse_wheel", "UI" },
-            { "ui_set_value", "UI" },
-            { "ui_invoke", "UI" },
-            { "ui_send_keys", "UI" },
-            { "ui_wait_for_element", "UI" },
-            { "ui_wait_idle", "UI" },
-            // Console
-            { "console_read", "Console" },
-            { "console_send", "Console" },
-            { "console_get_info", "Console" },
-            // Web (CDP)
-            { "web_connect", "Web" },
-            { "web_disconnect", "Web" },
-            { "web_status", "Web" },
-            { "web_navigate", "Web" },
-            { "web_screenshot", "Web" },
-            { "web_dom_get", "Web" },
-            { "web_dom_query", "Web" },
-            { "web_console", "Web" },
-            { "web_js_execute", "Web" },
-            { "web_network", "Web" },
-            { "web_element_click", "Web" },
-            { "web_element_set_value", "Web" },
-            // Test
-            { "test_discover", "Test" },
-            { "test_run", "Test" },
-            { "test_results", "Test" },
-            // NuGet
-            { "nuget_list", "NuGet" },
-            { "nuget_search", "NuGet" },
-            { "nuget_install", "NuGet" },
-            { "nuget_update", "NuGet" },
-            { "nuget_uninstall", "NuGet" },
-            // Navigation
-            { "code_goto_definition", "Navigation" },
-            { "code_find_references", "Navigation" },
-            { "code_goto_implementation", "Navigation" },
-            // SolutionExplorer
-            { "solution_add_project", "SolutionExplorer" },
-            { "solution_remove_project", "SolutionExplorer" },
-            { "project_add_file", "SolutionExplorer" },
-            { "project_remove_file", "SolutionExplorer" },
-            { "project_add_reference", "SolutionExplorer" },
-            { "project_remove_reference", "SolutionExplorer" },
-            // EditPreview
-            { "edit_preview", "EditPreview" },
-            { "edit_approve", "EditPreview" },
-            { "edit_reject", "EditPreview" },
-            { "edit_list_pending", "EditPreview" },
-        };
-
         public static void Register(McpToolRegistry registry, VsServiceAccessor accessor)
         {
             registry.Register(
@@ -194,7 +48,7 @@ namespace VsMcp.Extension.Tools
 
             foreach (var tool in allTools)
             {
-                var category = ToolCategories.TryGetValue(tool.Name, out var cat) ? cat : "Other";
+                var category = ToolCategoryMap.ToolToCategory.TryGetValue(tool.Name, out var cat) ? cat : "Other";
                 if (!categorized.ContainsKey(category))
                     categorized[category] = new List<object>();
 
@@ -229,8 +83,8 @@ namespace VsMcp.Extension.Tools
                         + "DRAG AND HIT-TESTING: ui_drag sends Win32 mouse events, so WPF visual hit-testing applies. "
                         + "If a visual element overlaps the drag start position, the event goes to that element instead of the intended target. "
                         + "When drag does not work as expected, use ui_get_tree or ui_find_elements to check what element is at the start position. "
-                        + "KEYBOARD INPUT: Use ui_send_keys to send keyboard shortcuts (e.g. 'ctrl+f', 'ctrl+s', 'alt+f4') or type text. "
-                        + "The tool brings the debugged app's window to the foreground before sending keys via Win32 SendInput.",
+                        + "Prefer ui_set_value for text and ui_invoke for buttons. Physical mouse and keyboard input requires allowPhysicalInput=true and an already foreground target. "
+                        + "Do not opt in automatically when background automation fails. After a timeout, inspect the target before retrying.",
                     web_debugging = "Use web_connect to connect to Chrome/Edge (via CDP) or Firefox (via RDP). "
                         + "Chrome/Edge: start with --remote-debugging-port (e.g. chrome --remote-debugging-port=9222). Auto-detection scans ports 9222-9229. "
                         + "Firefox: start with -start-debugger-server (e.g. firefox -start-debugger-server 6000). Requires devtools.debugger.remote-enabled=true in about:config. "
@@ -312,6 +166,7 @@ namespace VsMcp.Extension.Tools
                     solutionState = VsMcpPackage.SolutionState,
                     activeDocument = activeDoc,
                     debuggerMode = debugMode,
+                    isolatedLivePreview = IsolatedLivePreview.Status,
                     vsVersion = dte.Version,
                     vsEdition = dte.Edition
                 });

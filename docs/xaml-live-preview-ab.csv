@@ -1,0 +1,5 @@
+run,panes,starts,n,median,p95,maximum,over100,between250and400,over1000,windowTimeout,windows,previewStacks,resizeStacks
+on1,1/1,5,249,0.967,4.072,5193.255,3,0,1,3,1241,31,31
+off1,absent/absent,0,347,0.882,2.946,57.433,0,0,0,0,1308,0,0
+off2,absent/absent,0,347,0.988,3.036,51.239,0,0,0,0,1307,0,0
+on2,1/1,5,257,0.979,4.035,5020.728,2,0,1,1,1258,31,31

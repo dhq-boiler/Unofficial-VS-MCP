@@ -1,0 +1,16 @@
+<Project>
+  <ItemGroup>
+    <ProjectReference Include="$(MSBuildThisFileDirectory)VsMcp.UiaWorker\VsMcp.UiaWorker.csproj"
+                      ReferenceOutputAssembly="false" Private="false" IncludeOutputGroupsInVSIX="" />
+  </ItemGroup>
+  <PropertyGroup>
+    <CreateVsixContainerDependsOn>IncludeUiaWorker;$(CreateVsixContainerDependsOn)</CreateVsixContainerDependsOn>
+  </PropertyGroup>
+  <Target Name="IncludeUiaWorker" DependsOnTargets="ResolveProjectReferences">
+    <ItemGroup>
+      <VSIXSourceItem Include="$(MSBuildThisFileDirectory)VsMcp.UiaWorker\bin\$(Configuration)\net48\VsMcp.UiaWorker.exe">
+        <VSIXSubPath>UiaWorker</VSIXSubPath>
+      </VSIXSourceItem>
+    </ItemGroup>
+  </Target>
+</Project>

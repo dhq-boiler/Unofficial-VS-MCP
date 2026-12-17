@@ -5,7 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.VisualStudio.Shell;
+
 using Task = System.Threading.Tasks.Task;
 using Newtonsoft.Json.Linq;
 using VsMcp.Shared.Protocol;
@@ -23,10 +23,13 @@ namespace VsMcp.Extension.McpServer
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "VsMcp", "debug.log");
 
+        private static readonly bool TraceEnabled = Environment.GetEnvironmentVariable("VSMCP_TRACE") == "1";
+
         internal static void Log(string message)
         {
             try
             {
+                if (!TraceEnabled) return;
                 var line = $"{DateTime.Now:HH:mm:ss.fff} [{Thread.CurrentThread.ManagedThreadId}] {message}\n";
                 File.AppendAllText(LogPath, line);
             }
@@ -227,36 +230,25 @@ namespace VsMcp.Extension.McpServer
 
             try
             {
-                // Verify VS UI thread is responsive before executing tool
-                Log($"[Router] {toolName}: switching to UI thread...");
-                var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                try
-                {
-                    await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(cts.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    Log($"[Router] {toolName}: UI thread switch TIMED OUT (10s)");
-                    var timeoutResult = McpToolResult.Error("Visual Studio is not responding. The UI thread may be blocked by a modal dialog.");
-                    return JsonRpcResponse.Success(request.Id, WrapResult(JObject.FromObject(timeoutResult)));
-                }
-                Log($"[Router] {toolName}: UI thread OK, starting tool via Task.Run...");
-
                 // Run tool handler with timeout
                 var toolTask = Task.Run(() => handler(args));
-                var timeoutTask = Task.Delay(TimeSpan.FromSeconds(60));
-                Log($"[Router] {toolName}: awaiting Task.WhenAny (60s timeout)...");
+                // A full 60-second debugger wait can still need to collect a snapshot.
+                var timeoutSeconds = toolName == "debug_wait_for_event" ? 75 : 60;
+                using var timer = new CancellationTokenSource();
+                var timeoutTask = Task.Delay(TimeSpan.FromSeconds(timeoutSeconds), timer.Token);
+                Log($"[Router] {toolName}: awaiting Task.WhenAny ({timeoutSeconds}s timeout)...");
                 var completed = await Task.WhenAny(toolTask, timeoutTask).ConfigureAwait(false);
 
                 if (completed == timeoutTask)
                 {
-                    Log($"[Router] {toolName}: HANDLER TIMED OUT (60s)");
+                    Log($"[Router] {toolName}: HANDLER TIMED OUT ({timeoutSeconds}s)");
                     var timeoutResult = McpToolResult.Error(
-                        $"Tool '{toolName}' timed out after 60 seconds. "
+                        $"Tool '{toolName}' timed out after {timeoutSeconds} seconds. "
                         + "Visual Studio may be busy or blocked by a modal dialog.");
                     return JsonRpcResponse.Success(request.Id, WrapResult(JObject.FromObject(timeoutResult)));
                 }
 
+                timer.Cancel();
                 Log($"[Router] {toolName}: handler completed, awaiting result...");
                 var toolResult = await toolTask.ConfigureAwait(false);
                 Log($"[Router] {toolName}: returning result (isError={toolResult?.IsError})");

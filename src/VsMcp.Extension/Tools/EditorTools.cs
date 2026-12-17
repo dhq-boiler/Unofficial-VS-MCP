@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using EnvDTE;
 using EnvDTE80;
@@ -40,7 +41,7 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "file_read",
-                    "Read the contents of a file at a given path (does not need to be open in the editor). Can optionally read specific line ranges. For information about the document currently focused in the VS editor (without specifying a path), use get_active_document.",
+                    "Read a file by path, including unsaved text in its open editor buffer. Can optionally read specific line ranges. For information about the document currently focused in the VS editor (without specifying a path), use get_active_document.",
                     SchemaBuilder.Create()
                         .AddString("path", "Full path to the file to read", required: true)
                         .AddInteger("startLine", "Start line number (1-based, optional)")
@@ -51,7 +52,7 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "file_write",
-                    "DESTRUCTIVE: overwrite a file's entire contents (no diff, no approval). For partial replacement use file_edit; to show the user a diff preview that requires explicit approval before applying, use edit_preview with the 'content' parameter.",
+                    "DESTRUCTIVE: overwrite a file's entire contents (no diff, no approval). Refuses unsaved or conflicting changes and updates an open editor in place. For partial replacement use file_edit; to show the user a diff preview that requires explicit approval before applying, use edit_preview with the 'content' parameter.",
                     SchemaBuilder.Create()
                         .AddString("path", "Full path to the file to write", required: true)
                         .AddString("content", "The content to write to the file", required: true)
@@ -61,7 +62,7 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "file_edit",
-                    "Edit a file by replacing a specific text occurrence with new text",
+                    "Replace a unique text occurrence. Refuses unsaved or conflicting changes and updates an open editor in place.",
                     SchemaBuilder.Create()
                         .AddString("path", "Full path to the file to edit", required: true)
                         .AddString("oldText", "The exact text to find and replace", required: true)
@@ -158,24 +159,33 @@ namespace VsMcp.Extension.Tools
             var startLine = args.Value<int?>("startLine");
             var endLine = args.Value<int?>("endLine");
 
-            // Read from disk if not open in editor
-            if (!File.Exists(path))
+            path = Path.GetFullPath(path);
+            var snapshot = await accessor.RunOnUIThreadAsync(() => EditorFileEdit.CaptureSnapshot(path));
+            return await Task.Run(() => ReadLines(path, snapshot?.GetText(), startLine, endLine));
+        }
+
+        private static McpToolResult ReadLines(string path, string bufferText, int? startLine, int? endLine)
+        {
+            if (bufferText == null && !File.Exists(path))
                 return McpToolResult.Error($"File not found: {path}");
 
-            var lines = File.ReadAllLines(path);
-            var totalLines = lines.Length;
-
-            int start = (startLine.HasValue && startLine.Value > 0) ? startLine.Value - 1 : 0;
-            int end = (endLine.HasValue && endLine.Value > 0) ? Math.Min(endLine.Value, totalLines) : totalLines;
-
-            if (start >= totalLines)
-                return McpToolResult.Error($"Start line {startLine} exceeds file length ({totalLines} lines)");
-
+            int start = startLine > 0 ? startLine.Value - 1 : 0;
+            int limit = endLine > 0 ? endLine.Value : int.MaxValue;
             var sb = new StringBuilder();
-            for (int i = start; i < end; i++)
+            int totalLines = 0;
+            using (TextReader reader = bufferText == null ? (TextReader)File.OpenText(path) : new StringReader(bufferText))
             {
-                sb.AppendLine(lines[i]);
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (totalLines >= start && totalLines < limit) sb.AppendLine(line);
+                    totalLines++;
+                }
             }
+            int end = Math.Min(limit, totalLines);
+
+            if (start >= totalLines && (totalLines > 0 || startLine.HasValue))
+                return McpToolResult.Error($"Start line {startLine} exceeds file length ({totalLines} lines)");
 
             return McpToolResult.Success(new
             {
@@ -197,32 +207,7 @@ namespace VsMcp.Extension.Tools
             if (content == null)
                 return McpToolResult.Error("Parameter 'content' is required");
 
-            // Ensure directory exists
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
-
-            File.WriteAllText(path, content, Encoding.UTF8);
-
-            // If the file is open in the editor, reload it
-            await accessor.RunOnUIThreadAsync(() =>
-            {
-                var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-
-                foreach (Document doc in dte.Documents)
-                {
-                    if (string.Equals(doc.FullName, path, StringComparison.OrdinalIgnoreCase))
-                    {
-                        // Close and reopen to refresh
-                        doc.Close(vsSaveChanges.vsSaveChangesNo);
-                        dte.ItemOperations.OpenFile(path, Constants.vsViewKindTextView);
-                        break;
-                    }
-                }
-            });
-
-            return McpToolResult.Success($"File written: {path}");
+            return await ApplyFileEditAsync(accessor, path, content, null);
         }
 
         private static async Task<McpToolResult> FileEditAsync(VsServiceAccessor accessor, JObject args)
@@ -237,40 +222,26 @@ namespace VsMcp.Extension.Tools
 
             var newText = args.Value<string>("newText") ?? "";
 
-            if (!File.Exists(path))
-                return McpToolResult.Error($"File not found: {path}");
+            return await ApplyFileEditAsync(accessor, path, newText, oldText);
+        }
 
-            var content = File.ReadAllText(path);
-            var index = content.IndexOf(oldText, StringComparison.Ordinal);
-            if (index < 0)
-                return McpToolResult.Error("oldText not found in file");
-
-            // Verify uniqueness
-            var secondIndex = content.IndexOf(oldText, index + 1, StringComparison.Ordinal);
-            if (secondIndex >= 0)
-                return McpToolResult.Error("oldText appears multiple times in the file. Provide more context to make it unique.");
-
-            var newContent = content.Substring(0, index) + newText + content.Substring(index + oldText.Length);
-            File.WriteAllText(path, newContent, Encoding.UTF8);
-
-            // Refresh if open in editor
-            await accessor.RunOnUIThreadAsync(() =>
+        private static Task<McpToolResult> ApplyFileEditAsync(VsServiceAccessor accessor, string path, string replacement, string oldText)
+        {
+            return accessor.RunOnUIThreadAsync(() =>
             {
-                var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-
-                foreach (Document doc in dte.Documents)
+                try
                 {
-                    if (string.Equals(doc.FullName, path, StringComparison.OrdinalIgnoreCase))
-                    {
-                        doc.Close(vsSaveChanges.vsSaveChangesNo);
-                        dte.ItemOperations.OpenFile(path, Constants.vsViewKindTextView);
-                        break;
-                    }
+                    path = Path.GetFullPath(path);
+                    var original = EditorFileEdit.Capture(path, allowNew: oldText == null);
+                    var content = oldText == null ? replacement : DiskEditVersion.ReplaceUnique(original.Original, oldText, replacement);
+                    original.Apply(path, content);
+                    return McpToolResult.Success(oldText == null ? $"File written: {path}" : $"File edited: {path}");
+                }
+                catch (Exception ex)
+                {
+                    return McpToolResult.Error(ex.Message);
                 }
             });
-
-            return McpToolResult.Success($"File edited: {path}");
         }
 
         private static async Task<McpToolResult> GetActiveDocumentAsync(VsServiceAccessor accessor)
@@ -349,19 +320,33 @@ namespace VsMcp.Extension.Tools
                 return McpToolResult.Error("No solution is open");
 
             // Search files on a background thread (not the UI thread)
-            return await Task.Run(() =>
+            try
+            {
+                return await Task.Run(Search);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return McpToolResult.Error("Regex match timed out");
+            }
+
+            McpToolResult Search()
             {
                 var comparison = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
                 var results = new List<object>();
                 var filesSearched = 0;
 
-                System.Text.RegularExpressions.Regex regex = null;
+                Regex regex = null;
                 if (useRegex)
                 {
-                    var options = matchCase
-                        ? System.Text.RegularExpressions.RegexOptions.None
-                        : System.Text.RegularExpressions.RegexOptions.IgnoreCase;
-                    regex = new System.Text.RegularExpressions.Regex(query, options);
+                    var options = matchCase ? RegexOptions.None : RegexOptions.IgnoreCase;
+                    try
+                    {
+                        regex = SearchRegex.Create(query, options);
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        return McpToolResult.Error("Invalid regex pattern: " + ex.Message);
+                    }
                 }
 
                 foreach (var file in SearchFileEnumerator.Enumerate(searchDirectories, projectFiles, filePattern))
@@ -393,7 +378,7 @@ namespace VsMcp.Extension.Tools
                             }
                         }
                     }
-                    catch { /* skip unreadable files */ }
+                    catch (Exception ex) when (!(ex is RegexMatchTimeoutException)) { /* skip unreadable files */ }
 
                     if (results.Count >= maxResults)
                         break;
@@ -408,7 +393,7 @@ namespace VsMcp.Extension.Tools
                     truncated = results.Count >= maxResults,
                     results
                 });
-            });
+            }
         }
 
         private static void CollectSearchPaths(Project project, ISet<string> directories, ISet<string> files)

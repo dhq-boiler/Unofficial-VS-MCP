@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using VsMcp.Extension.Tools;
 
 var root = Path.Combine(Directory.GetCurrentDirectory(), "VsMcpSearchTests-" + Guid.NewGuid().ToString("N"));
@@ -39,6 +40,19 @@ try
         new[] { project }, new[] { linked }, "*.xaml");
     Check("EQ-4: question-mark wildcard matches one character",
         new[] { project }, Array.Empty<string>(), "mai?.cpp", "main.cpp");
+
+    var slowGlobFile = Path.Combine(root, new string('a', 96) + "b");
+    var slowGlob = string.Concat(Enumerable.Repeat("*a", 32)) + "*b?";
+    Write(slowGlobFile);
+    try
+    {
+        SearchFileEnumerator.Enumerate(Array.Empty<string>(), new[] { slowGlobFile }, slowGlob).ToArray();
+        throw new Exception("A file pattern exceeding the regex timeout must fail the search");
+    }
+    catch (RegexMatchTimeoutException ex) when (ex.MatchTimeout == TimeSpan.FromMilliseconds(250))
+    {
+        Console.WriteLine("PASS ER-4: a file pattern timeout propagates from enumeration with the 250ms limit");
+    }
 }
 finally
 {

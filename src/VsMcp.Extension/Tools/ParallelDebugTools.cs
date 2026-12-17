@@ -138,46 +138,50 @@ namespace VsMcp.Extension.Tools
                 if (dte.Debugger.CurrentMode != dbgDebugMode.dbgBreakMode)
                     return McpToolResult.Error("Debugger must be in Break mode");
 
-                // Save current thread
                 var originalThread = dte.Debugger.CurrentThread;
+                var originalFrame = dte.Debugger.CurrentStackFrame;
+                if (originalThread == null || originalFrame == null)
+                    return McpToolResult.Error("Cannot preserve the current debugger selection.");
                 var results = new List<object>();
-
-                foreach (Thread thread in dte.Debugger.CurrentProgram.Threads)
-                {
-                    try
-                    {
-                        dte.Debugger.CurrentThread = thread;
-                        var result = dte.Debugger.GetExpression(expression, false, 2000);
-
-                        results.Add(new
-                        {
-                            threadId = thread.ID,
-                            threadName = thread.Name,
-                            value = result.IsValidValue ? result.Value : null,
-                            type = result.IsValidValue ? result.Type : null,
-                            error = result.IsValidValue ? null : "Could not evaluate"
-                        });
-                    }
-                    catch
-                    {
-                        results.Add(new
-                        {
-                            threadId = thread.ID,
-                            threadName = thread.Name,
-                            value = (string)null,
-                            type = (string)null,
-                            error = "Thread not accessible"
-                        });
-                    }
-                }
-
-                // Restore original thread
                 try
                 {
-                    if (originalThread != null)
-                        dte.Debugger.CurrentThread = originalThread;
+                    foreach (Thread thread in dte.Debugger.CurrentProgram.Threads)
+                    {
+                        try
+                        {
+                            if (dte.Debugger.CurrentThread?.ID != thread.ID)
+                                dte.Debugger.CurrentThread = thread;
+                            var result = dte.Debugger.GetExpression(expression, false, 2000);
+
+                            results.Add(new
+                            {
+                                threadId = thread.ID,
+                                threadName = thread.Name,
+                                value = result.IsValidValue ? result.Value : null,
+                                type = result.IsValidValue ? result.Type : null,
+                                error = result.IsValidValue ? null : "Could not evaluate"
+                            });
+                        }
+                        catch
+                        {
+                            results.Add(new
+                            {
+                                threadId = thread.ID,
+                                threadName = thread.Name,
+                                value = (string)null,
+                                type = (string)null,
+                                error = "Thread not accessible"
+                            });
+                        }
+                    }
                 }
-                catch { }
+                finally
+                {
+                    if (dte.Debugger.CurrentThread?.ID != originalThread.ID)
+                        dte.Debugger.CurrentThread = originalThread;
+                    if (dte.Debugger.CurrentStackFrame != originalFrame)
+                        dte.Debugger.CurrentStackFrame = originalFrame;
+                }
 
                 return McpToolResult.Success(new
                 {

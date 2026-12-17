@@ -8,7 +8,7 @@
 
 ## Features
 
-VS MCP Server exposes **115 tools** across the following categories:
+VS MCP Server exposes tools across the following categories:
 
 | Category | Tools | Description |
 |----------|------:|-------------|
@@ -19,11 +19,11 @@ VS MCP Server exposes **115 tools** across the following categories:
 | Edit Preview | 4 | Diff preview, approve/reject edits with VS diff viewer |
 | Code Navigation | 3 | Go to definition, find references, go to implementation |
 | Solution Explorer | 6 | Add/remove projects, files, and references |
-| Debugger | 13 | Start/stop/restart, attach, stepping, call stack, locals, threads, evaluate, run without debugging |
+| Debugger | 21 | Start/stop/restart, attach, stepping, event waits, exception snapshots, watchdog, call stack, locals, threads, evaluate, run without debugging |
 | Breakpoints | 4 | Set/remove/list, enable/disable breakpoints |
 | Output & Diagnostics | 5 | Read/write/clear output panes, error list, XAML binding errors |
 | Console | 3 | Read console output, send input/keys, get console info for debugged apps |
-| UI Automation | 10 | Capture screenshots, inspect UI trees, find/click/right-click/drag/invoke elements |
+| UI Automation | 23 | Computer Use sessions, screenshots, UI trees, changes, element actions and guarded input |
 | Web | 12 | Browser automation via Chrome CDP and Firefox RDP — navigation, DOM, console, network, screenshots |
 | Test | 3 | Discover, run, and view test results |
 | NuGet | 5 | Search, install, update, remove NuGet packages |
@@ -39,8 +39,8 @@ VS MCP Server exposes **115 tools** across the following categories:
 | `get_status` | Get the current Visual Studio status including solution state, active document, and debugger mode |
 | `get_help` | Get a categorized list of all available vs-mcp tools with descriptions |
 | `focus_guard_get` | Get whether the focus guard is currently on |
-| `focus_guard_set` | Turn the focus guard on or off — when on, MCP-driven builds, output writes, and debug launches do not steal foreground focus from the currently focused application, and VS is kept minimized across `debug_start` if it was already minimized |
-| `focus_guard_audit_read` | Read recent foreground-window transitions from a bounded ring buffer — each entry names the process/window that gained (and lost) foreground, with timestamp and whether the guard was on. Use this to identify what actually stole focus. |
+| `focus_guard_set` | Control background behavior for the current VS instance. Physical input requires a separate opt-in. |
+| `focus_guard_audit_read` | Inspect recent foreground transitions without collecting window titles |
 | `focus_guard_audit_clear` | Clear the buffered foreground-transition events so a subsequent audit read starts from a clean slate |
 
 #### Solution
@@ -62,10 +62,10 @@ VS MCP Server exposes **115 tools** across the following categories:
 
 | Tool | Description |
 |------|-------------|
-| `build_solution` | Build the entire solution (auto-stops debugger if active) |
-| `build_project` | Build a specific project (auto-stops debugger if active) |
-| `clean` | Clean the solution build output (auto-stops debugger if active) |
-| `rebuild` | Clean and rebuild the entire solution (auto-stops debugger if active) |
+| `build_solution` | Build the entire solution |
+| `build_project` | Build a specific project |
+| `clean` | Clean the solution build output |
+| `rebuild` | Clean and rebuild the entire solution |
 | `get_build_errors` | Get the list of build errors and warnings from the Visual Studio Error List |
 | `build_configuration` | Get or set the active solution build configuration and platform (e.g. Debug/Release, Any CPU/x64) |
 
@@ -95,7 +95,7 @@ VS MCP Server exposes **115 tools** across the following categories:
 | Tool | Description |
 |------|-------------|
 | `code_goto_definition` | Navigate to the definition of a symbol at the specified position |
-| `code_find_references` | Find all references of a symbol at the specified position |
+| `code_find_references` | Find references in the Roslyn workspace without opening tabs. Set `showResults: true` for interactive VS search, including other languages. |
 | `code_goto_implementation` | Navigate to the implementation of an interface or abstract member |
 
 #### Solution Explorer
@@ -120,12 +120,35 @@ VS MCP Server exposes **115 tools** across the following categories:
 | `debug_attach` | Attach the debugger to a running process by name or PID |
 | `debug_break` | Break (pause) the debugger at the current execution point |
 | `debug_continue` | Continue (resume) execution after a breakpoint or break |
+| `debug_wait_for_event` | Wait for a debugger stop, a UI hang or session end without polling. The wait does not resume execution. |
+| `debug_exception_snapshot` | Inspect an exception while execution is paused. Collect available exception details, stack frames and diagnostic context in one call. |
 | `debug_step` | Step through code (direction: over, into, or out) |
 | `debug_get_callstack` | Get the current call stack of the active thread |
 | `debug_get_locals` | Get the local variables in the current stack frame |
 | `debug_get_threads` | Get all threads in the current debug session |
 | `debug_get_mode` | Get the current debugger mode (Design, Running, or Break) |
 | `debug_evaluate` | Evaluate an expression in the current debug context (only works in break mode) |
+
+Try the [order processing demo](samples/DebuggerEvents/README.md) to follow a bad input from a breakpoint to the exception it causes. After `debug_start`, call `debug_wait_for_event` with `{"events":["breakpoint"],"includeLocals":true}`. Resume with `debug_continue`, then wait for `{"events":["exception"]}`. The result already includes a snapshot. Use `debug_exception_snapshot` separately if Visual Studio is already paused on an exception and you need more detail.
+
+Visual Studio must break on the exception. A matching current stop returns immediately. A timeout (`timeoutMs` from 0 to 60000, default 30000) leaves the debuggee alone. On a single stdio connection, send the command that starts or resumes execution **before** waiting. Snapshots may evaluate exception properties and include source code, variable values and debug output. Review them before sharing.
+
+#### Debug Watchdog
+
+When you launch a desktop app with `debug_start`, the watchdog checks whether its main window responds. It records sustained stalls even when the agent is busy with another tool. It never calls Break All, resumes the app or brings Visual Studio to the foreground to investigate.
+
+| Tool | Description |
+|------|-------------|
+| `debug_watchdog_status` | Check whether the watchdog is monitoring a window before interpreting a quiet run. |
+| `debug_watchdog_start` | Enable monitoring for a running debug session. |
+| `debug_watchdog_stop` | Disable monitoring without stopping the app. |
+| `debug_get_incidents` | Check for stalls after an operation, including stalls that have already cleared. |
+| `debug_get_incident` | Inspect the evidence recorded for one incident. |
+| `debug_diagnose_hang` | Collect diagnostic details, including available thread stacks when already paused. |
+
+Try the [WPF watchdog demo](samples/DebugWatchdog/README.md). Trigger a scenario first, then call `debug_wait_for_event` with `{"events":["hang_detected"],"timeoutMs":15000}`. If the UI action itself timed out, check `debug_get_incidents` before retrying the action. A timeout alone does not establish that the action failed.
+
+Treat an unresponsive window as a symptom. A busy loop and a thread waiting on a lock can both block the UI. Review the captured evidence before attributing a cause. Monitoring runs inside the extension. An idle AI client needs its own wake-up mechanism to act on a finding.
 
 #### Breakpoint
 
@@ -154,6 +177,26 @@ VS MCP Server exposes **115 tools** across the following categories:
 | `console_send` | Send text input or special keys to the console of a debugged console application |
 | `console_get_info` | Get console buffer size, cursor position, and window information of a debugged console application |
 
+#### Computer Use
+
+Use the UI tool group for a running local desktop debuggee. For unattended testing while someone uses the PC, [launch Visual Studio on a separate desktop](scripts/isolated-vs.md) before starting the app. Connect to the returned MCP URL or start the proxy with `--pid` and the returned VS process ID. Opening a session does not move an existing app to another desktop.
+
+In an isolated Exp instance, VS-MCP hides the XAML Live Preview pane to avoid stalls during WPF debugging. This can persist in the Exp window layout. The normal desktop is unaffected. Check `get_status.isolatedLivePreview` for the guard state. See the [comparison](docs/vs-responsiveness.md).
+
+| Tool | Description |
+|------|-------------|
+| `computer_open` | Pin the main window and process. Choose `background` (default), `isolated`, or `interactive`. Pass the returned `sessionId` to subsequent tools. |
+| `computer_observe` | Save a baseline of up to 150 UI Automation elements. Request `screenshot: true` for an optional image, limited to one per two seconds. Blank captures fall back to a labeled layout diagram. |
+| `computer_act` | Use a unique `automationId` for `click`, `setValue`, `scroll`, `toggle` or `select`. Check the outcome before retrying. |
+| `computer_wait` | Wait for a semantic change, or supply an `automationId` to wait for presence or disappearance (`absent: true`). |
+| `computer_diff` | Read added, removed and changed elements since the last observation. A truncated tree cannot establish absence. |
+| `computer_status` | Inspect the target, desktop isolation, foreground state and approval. |
+| `computer_close` | Discard the session and permission. Debugging continues. Breaking or ending the debug session also releases the target. |
+
+Background and isolated sessions use UI Automation only. The foreground app on the default desktop is protected from these actions. Application code can still open dialogs or activate windows. Separate desktops share hardware and application data. UI trees, images and diffs may contain private data.
+
+Ask the user before choosing interactive mode. A physical `pointerClick`, `doubleClick`, `rightClick`, `drag` or navigation `key` on the default desktop needs approval in the VS notification bar. A pending request expires after two minutes. Once approved, the user has 30 seconds to return focus to the target and the client must submit the same action again. Each interactive session grants at most one physical action. Never repeat a rejected request. Coordinates are physical screen pixels, not coordinates from a resized image or layout diagram.
+
 #### UI Automation
 
 | Tool | Description |
@@ -167,10 +210,11 @@ VS MCP Server exposes **115 tools** across the following categories:
 | `ui_click` | Click a UI element by AutomationId, Name, or screen coordinates |
 | `ui_double_click` | Double-click a UI element by AutomationId, Name, or screen coordinates |
 | `ui_right_click` | Right-click a UI element by AutomationId, Name, or screen coordinates |
+| `ui_mouse_wheel` | Scroll using UI Automation or a message to the target window when possible |
 | `ui_drag` | Perform a drag-and-drop operation from start coordinates to end coordinates |
 | `ui_set_value` | Set the value of a UI element using ValuePattern |
 | `ui_invoke` | Invoke the default action on a UI element using InvokePattern |
-| `ui_send_keys` | Send keyboard input (shortcuts like `ctrl+f`, text typing) to the debugged application |
+| `ui_send_keys` | With `automationId` and `text`, replace the complete value via UI Automation. Physical typing and shortcuts require `allowPhysicalInput: true` and an already focused debuggee. |
 | `ui_wait_for_element` | Wait until a UI element reaches a given state (`appears`/`disappears`/`enabled`/`focused`) with a timeout |
 | `ui_wait_idle` | Wait until the UI Automation tree stops changing for a quiet period (useful after triggering async UI updates) |
 
@@ -406,12 +450,51 @@ You can also specify individual category names (e.g. `--tools General,Build,Debu
 - If VS is restarted, StdioProxy automatically reconnects on the next `tools/call` request.
 - Stale port files from crashed or closed VS instances are cleaned up automatically during discovery.
 
-## Showcase: hands-off AI-driven dogfood
+## Background operation
 
-With `focus_guard_set enabled=true`, an AI agent can drive a full
-build → debug → UI verification cycle in Visual Studio on one monitor
-while the developer keeps a fullscreen application (e.g. a game) running
-on another — no focus theft, no window flicker, no context switch.
+Build, clean, rebuild and configuration changes leave an active debug session running and return an error. Do not automatically stop someone else's debugging session to retry. Solution builds wait for a completion event without holding the UI thread. If completion is unconfirmed after 55 seconds, inspect Build output before retrying. The IDE may still be building.
+
+Extension request tracing is off by default. For troubleshooting, set `VSMCP_TRACE=1` in the environment of a new Visual Studio process. Trace output in `%LOCALAPPDATA%\VsMcp\debug.log` may contain sensitive details. See the [responsiveness checks](docs/vs-responsiveness.md) for measured results and limits.
+
+Use `ui_find_elements` to identify a control, `ui_invoke` for its default action
+and `ui_set_value` to change text. If a control lacks the requested pattern,
+report the limitation. Only request `allowPhysicalInput: true` during an
+attended interaction with the target already in front. After a timeout, check
+the application state before retrying. An action may already have reached it.
+Older clients that pass `blockInput: true` must remove that option. The
+extension keeps user input enabled.
+
+The first targeted click or value replacement starts the bundled
+`UiaWorker/VsMcp.UiaWorker.exe` on demand. The extension reuses it for the
+same process and window. This covers `ui_invoke`, element-based `ui_click`,
+`ui_set_value`, `ui_send_keys` with an AutomationId and text, and
+`computer_act` click and setValue. The worker disables UI Automation's
+automatic focus request. Applications can still move focus themselves.
+Use a unique AutomationId. Name-based clicks also accept a single invokable
+match among same-name nodes. Disabled and password controls are rejected.
+A break, debug session end or target exit retires the worker. A lost reply
+never triggers a second attempt or an automatic physical click.
+
+Read an open document with `file_read` to see the editor contents. If a write
+reports a conflict, preserve the user's unsaved edits and read the current
+version before preparing another proposal. Do not close the tab to force a
+reload.
+
+The focus guard is on by default. Where the debugger supports it, the
+extension requests suppression of foreground switching during MCP-driven
+debugging. This is a best-effort request. Visual Studio, a
+debuggee or another extension can still activate a window or show a dialog.
+Explicit commands such as opening a file or previewing a diff can change the
+selected tab. See the [audit and acceptance criteria](docs/background-operation-audit.md).
+
+Auditing is off by default. To investigate foreground changes, call
+`focus_guard_set` with `{"enabled":true,"auditEnabled":true}`, clear the
+buffer with `focus_guard_audit_clear`, then call `focus_guard_audit_read`
+after the test. Sampling at 100 ms can miss brief transitions. The audit
+records whether this VS instance has focus and omits external window titles.
+Disable sampling with `{"enabled":true,"auditEnabled":false}`.
+
+### Earlier WPF example
 
 Paired with **[jidodebugger](https://jidodebugger.dhq-boiler.dev/)**
 — an upstream MCP server that sits above vs-mcp's desktop-app UIA
@@ -421,7 +504,7 @@ ViewModel-property waits via `wpf_bridge_inject` /
 `wpf_invoke_command` / `wpf_wait_for`, on top of the raw UIA tools
 vs-mcp already provides) — the loop becomes: vs-mcp launches the
 debuggee under the focus guard, jidodebugger drives its UI over the
-same MCP session, and neither side has to touch the foreground.
+same MCP session. The following recording predates the current focus guard.
 
 Recorded end-to-end run against a WPF debuggee (6 tool calls, zero
 human interventions, zero foreground steals):
@@ -434,31 +517,6 @@ human interventions, zero foreground steals):
 | 4 | `wpf_wait_for` viewModel appears (jidodebugger) | matchCount=5 (~3.9 s) | — |
 | 5 | `wpf_invoke_command` OpenMemberByKeyCommand (jidodebugger) | fired=true, awaitedAsync=true | — |
 | 6 | `wpf_wait_for` propertyNotNull (jidodebugger) | matched | — |
-
-How it works under the hood, when the guard is on:
-
-1. `LockSetForegroundWindow` denies foreign `SetForegroundWindow` calls
-   during the debug-start window.
-2. `SPI_SETFOREGROUNDLOCKTIMEOUT` is temporarily raised so the launched
-   debuggee's own activation attempts are demoted to a taskbar flash.
-3. If VS is minimized at the moment `debug_start` /
-   `debug_start_without_debugging` / `debug_restart` is invoked, it is
-   re-minimized (`SW_SHOWMINNOACTIVE`) whenever it tries to auto-restore
-   during the lock window.
-
-The setting is off by default, so opt-in via `focus_guard_set` before an
-autonomous session and turn it off again when you want normal VS focus
-behavior back.
-
-### Observability
-
-When focus does slip through, you don't have to guess what took it. A
-background auditor (started automatically) records every foreground
-transition Windows fires — process name, window title, timestamp, and
-whether the guard was on. Call `focus_guard_audit_read` right after any
-perceived focus steal to see exactly which process / window pulled
-foreground and when, and `focus_guard_audit_clear` to reset the buffer
-before a new test scenario.
 
 ## Bundled Claude Code Skills
 

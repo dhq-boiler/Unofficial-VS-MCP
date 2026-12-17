@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net8.0;net48</TargetFrameworks>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/VsMcp.Extension/Tools/DiskEditVersion.cs" Link="DiskEditVersion.cs" />
+    <Compile Include="../../src/VsMcp.Extension/Tools/EditorFileEdit.cs" Link="EditorFileEdit.cs" />
+    <Compile Include="../../src/VsMcp.Extension/Tools/UiInputPolicy.cs" Link="UiInputPolicy.cs" />
+    <Compile Include="../../src/VsMcp.Extension/Tools/UiaProtocol.cs" Link="UiaProtocol.cs" />
+  </ItemGroup>
+</Project>

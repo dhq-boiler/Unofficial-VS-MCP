@@ -41,7 +41,21 @@ Before starting a crawl, confirm via `get_status`:
 If any of the above fails, stop and ask the user how to proceed instead of
 guessing.
 
-## Crawl loop
+## Computer Use sessions
+
+When available, prefer `computer_open` on the running local debuggee. Choose
+`isolated` on the dedicated VS desktop or `background` otherwise. Keep the
+returned session ID for all subsequent calls. Observe with `computer_observe`,
+act on a unique automationId with `computer_act`, and verify the expected
+result with `computer_wait` and `computer_diff`. Observe again to refresh the
+baseline. Check `debug_get_incidents` on stalls. A layout diagram cannot
+verify rendering. Close with `computer_close` when finished.
+
+Apply the dangerous-action rules below in every mode. Never request physical
+input during an unattended crawl. Record unsupported controls and stop when
+the pinned target changes. Do not fall back to legacy actions on denial.
+
+## Legacy crawl loop for versions without Computer Use
 
 For each iteration the agent should:
 
@@ -50,7 +64,7 @@ For each iteration the agent should:
    annotates each node with its `role`, `id`, `name`, `actions`, and `state`.
 2. **Fingerprint the screen.** Build a signature from
    `window.title + focused.role + focused.automationId + top-level child roles`.
-   Skip screens you have already explored (track signatures in memory for the
+   Omit focus fields when another app has focus. Skip screens you have already explored (track signatures in memory for the
    duration of the crawl).
 3. **Catalogue interactive targets.** From the tree, collect every node whose
    `actions` array contains `invoke`, `toggle`, `select`, or `expand`. Prefer
@@ -62,7 +76,10 @@ For each iteration the agent should:
      tabs) over destructive verbs ("Delete", "Remove", "Uninstall").
    - Toggles and selects *last*, since they rarely reveal new screens.
 5. **Act.** Use `ui_invoke` (preferred when an AutomationId exists) or
-   `ui_click` (by name if no id). Never fall back to raw coordinates.
+   `ui_click` (by name if no id). Never fall back to raw coordinates or enable
+   physical input during an unattended crawl. If a control needs foreground
+   interaction, record it as untested. After a timeout, inspect the state
+   before deciding whether another action is safe.
 6. **Settle.** Immediately call `ui_wait_idle` with `quietMs: 600`,
    `timeoutMs: 4000` so any async UI updates finish before the next
    observation.

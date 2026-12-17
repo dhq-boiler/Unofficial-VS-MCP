@@ -27,7 +27,7 @@ namespace VsMcp.Extension.Tools
             registry.Register(
                 new McpToolDefinition(
                     "output_write",
-                    "Write text to a Visual Studio Output window pane",
+                    "Write text to a Visual Studio Output window pane. Background mode (default) skips pane activation.",
                     SchemaBuilder.Create()
                         .AddString("text", "The text to write to the output pane", required: true)
                         .AddString("pane", "The name of the output pane (default: 'VsMcp')")
@@ -38,11 +38,9 @@ namespace VsMcp.Extension.Tools
                 new McpToolDefinition(
                     "output_read",
                     "Read the content of a Visual Studio Output window pane (Build / Debug / Test / etc. — the panes shown in VS's Output tool window). Supports localized pane names. Call without pane parameter to list available panes. Returns the last 'tail' lines by default (200). Use tail=0 to read all content. Use 'pattern' to filter lines by regex. For the stdout/stderr of a debugged console application (the actual console window, not the VS Output pane), use console_read instead.",
-                    SchemaBuilder.Create()
+                    OutputLineSearch.AddOptions(SchemaBuilder.Create()
                         .AddString("pane", "The name of the output pane to read (e.g. 'Build', 'Debug')")
-                        .AddInteger("tail", "Number of lines to return from the end (default: 200, 0 = all)")
-                        .AddString("pattern", "Regex pattern to filter lines (only matching lines are returned)")
-                        .Build()),
+                        .AddInteger("tail", "Number of lines to return from the end (default: 200, 0 = all)"), "pattern", "Case-insensitive regex to filter lines")),
                 args => OutputReadAsync(accessor, args));
 
             registry.Register(
@@ -64,7 +62,7 @@ namespace VsMcp.Extension.Tools
                 args => ErrorListGetAsync(accessor, args));
         }
 
-        private static OutputWindowPane FindPane(OutputWindow outputWindow, string paneName)
+        internal static OutputWindowPane FindPane(OutputWindow outputWindow, string paneName)
         {
             // Build list of names to match: the given name + any aliases
             var namesToMatch = new List<string> { paneName };
@@ -112,20 +110,29 @@ namespace VsMcp.Extension.Tools
                 var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
                     .Run(() => accessor.GetDteAsync());
 
-                var outputWindow = dte.ToolWindows.OutputWindow;
-                var pane = FindPane(outputWindow, paneName);
-
-                // Create if not found
-                if (pane == null)
-                {
-                    pane = outputWindow.OutputWindowPanes.Add(paneName);
-                }
-
-                pane.OutputString(text + Environment.NewLine);
-                if (!FocusGuard.Enabled) pane.Activate();
-
+                WriteLine(dte, paneName, text);
                 return McpToolResult.Success($"Written to output pane '{paneName}'");
             });
+        }
+
+        internal static void WriteLine(DTE2 dte, string paneName, string text)
+        {
+            var outputWindow = dte.ToolWindows.OutputWindow;
+            var pane = FindPane(outputWindow, paneName);
+            if (pane == null && FocusGuard.Enabled)
+            {
+                // The DTE Add method does not expose the initial visibility flag.
+                var service = (Microsoft.VisualStudio.Shell.Interop.IVsOutputWindow)
+                    Microsoft.VisualStudio.Shell.Package.GetGlobalService(typeof(Microsoft.VisualStudio.Shell.Interop.SVsOutputWindow));
+                var id = Guid.NewGuid();
+                Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(service.CreatePane(ref id, paneName, 0, 0));
+                Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(service.GetPane(ref id, out var created));
+                Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(created.OutputStringThreadSafe(text + Environment.NewLine));
+                return;
+            }
+            if (pane == null) pane = outputWindow.OutputWindowPanes.Add(paneName);
+            pane.OutputString(text + Environment.NewLine);
+            if (!FocusGuard.Enabled) pane.Activate();
         }
 
         private static async Task<McpToolResult> OutputClearAsync(VsServiceAccessor accessor, JObject args)
@@ -151,25 +158,16 @@ namespace VsMcp.Extension.Tools
         private static async Task<McpToolResult> OutputReadAsync(VsServiceAccessor accessor, JObject args)
         {
             var paneName = args.Value<string>("pane");
-            var tailParam = args["tail"];
-            int tailLines = tailParam != null ? (int)tailParam : 200;
-            var pattern = args.Value<string>("pattern");
+            int tailLines = 200;
+            if (args["tail"] != null && (args["tail"].Type != JTokenType.Integer ||
+                !int.TryParse(args["tail"].ToString(), out tailLines) || tailLines < 0))
+                return McpToolResult.Error("tail must be a nonnegative integer");
+            var error = OutputLineSearch.Parse(args, "pattern", out var search);
+            if (error != null) return McpToolResult.Error(error);
 
-            // Validate regex early
-            Regex regex = null;
-            if (!string.IsNullOrEmpty(pattern))
-            {
-                try
-                {
-                    regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
-                }
-                catch (ArgumentException ex)
-                {
-                    return McpToolResult.Error($"Invalid regex pattern: {ex.Message}");
-                }
-            }
-
-            return await accessor.RunOnUIThreadAsync(() =>
+            string content = null;
+            int totalLines = 0;
+            var earlyResult = await accessor.RunOnUIThreadAsync(() =>
             {
                 var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
                     .Run(() => accessor.GetDteAsync());
@@ -201,52 +199,34 @@ namespace VsMcp.Extension.Tools
                 // Read content
                 var textDocument = pane.TextDocument;
                 var editPoint = textDocument.StartPoint.CreateEditPoint();
-                var content = editPoint.GetText(textDocument.EndPoint);
-                var totalLines = textDocument.EndPoint.Line;
-
-                var lines = content.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
-
-                // Apply pattern filter
-                int matchedLines = 0;
-                if (regex != null)
-                {
-                    var filtered = new List<string>();
-                    foreach (var line in lines)
-                    {
-                        if (regex.IsMatch(line))
-                            filtered.Add(line);
-                    }
-                    matchedLines = filtered.Count;
-                    lines = filtered.ToArray();
-                }
-
-                // Apply tail limit
-                bool truncated = false;
-                if (tailLines > 0 && lines.Length > tailLines)
-                {
-                    var startIndex = lines.Length - tailLines;
-                    var tail = new string[tailLines];
-                    Array.Copy(lines, startIndex, tail, 0, tailLines);
-                    lines = tail;
-                    truncated = true;
-                }
-
-                content = string.Join("\n", lines);
-
-                var result = new Dictionary<string, object>
-                {
-                    { "pane", paneName },
-                    { "totalLines", totalLines },
-                    { "truncated", truncated },
-                    { "returnedLines", lines.Length },
-                    { "content", content }
-                };
-
-                if (regex != null)
-                    result["matchedLines"] = matchedLines;
-
-                return McpToolResult.Success(result);
+                content = editPoint.GetText(textDocument.EndPoint);
+                totalLines = textDocument.EndPoint.Line;
+                return null;
             });
+            if (earlyResult != null) return earlyResult;
+
+            try
+            {
+                return await Task.Run(() =>
+                {
+                    var filtered = search.Apply(content, tailLines);
+                    var result = new Dictionary<string, object>
+                    {
+                        { "pane", paneName },
+                        { "totalLines", totalLines },
+                        { "truncated", filtered.Truncated },
+                        { "returnedLines", filtered.Returned },
+                        { "content", filtered.Content }
+                    };
+                    if (search.HasPattern)
+                    {
+                        result["matchedLines"] = filtered.Matches;
+                        if (filtered.Matches == 0) result["message"] = "No matching lines.";
+                    }
+                    return McpToolResult.Success(result);
+                });
+            }
+            catch (RegexMatchTimeoutException) { return McpToolResult.Error("Regex match timed out"); }
         }
 
         private static async Task<McpToolResult> ErrorListGetAsync(VsServiceAccessor accessor, JObject args)

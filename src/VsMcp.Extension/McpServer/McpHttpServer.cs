@@ -21,6 +21,8 @@ namespace VsMcp.Extension.McpServer
         private CancellationTokenSource _cts;
         private int _port;
         private bool _disposed;
+        private Task _portWrites = Task.CompletedTask;
+        private readonly int _pid = Process.GetCurrentProcess().Id;
 
         public int Port => _port;
 
@@ -44,8 +46,7 @@ namespace VsMcp.Extension.McpServer
             _listener.Start();
 
             // Write port file for discovery
-            var pid = Process.GetCurrentProcess().Id;
-            PortDiscovery.WritePort(pid, _port);
+            PortDiscovery.WritePort(_pid, _port);
 
             // Start listening loop (fire-and-forget is intentional)
             _ = Task.Run(() => ListenLoopAsync(_cts.Token));
@@ -55,8 +56,9 @@ namespace VsMcp.Extension.McpServer
 
         public void UpdateSolutionInPortFile(string slnPath)
         {
-            var pid = Process.GetCurrentProcess().Id;
-            PortDiscovery.UpdateSolutionPath(pid, slnPath);
+            // Independent writes could publish a previous solution after the next one opens.
+            _portWrites = _portWrites.ContinueWith(_ => PortDiscovery.UpdateSolutionPath(_pid, slnPath),
+                TaskScheduler.Default);
         }
 
         public void Stop()
@@ -64,8 +66,7 @@ namespace VsMcp.Extension.McpServer
             _cts?.Cancel();
             _listener?.Stop();
 
-            var pid = Process.GetCurrentProcess().Id;
-            PortDiscovery.RemovePort(pid);
+            _portWrites = _portWrites.ContinueWith(_ => PortDiscovery.RemovePort(_pid), TaskScheduler.Default);
 
             Debug.WriteLine("[VsMcp] HTTP server stopped");
         }

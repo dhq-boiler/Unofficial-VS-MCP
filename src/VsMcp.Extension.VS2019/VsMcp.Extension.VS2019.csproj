@@ -5,7 +5,7 @@
     <LangVersion>latest</LangVersion>
     <RootNamespace>VsMcp.Extension</RootNamespace>
     <AssemblyName>VsMcp.Extension</AssemblyName>
-    <Version>0.13.4</Version>
+    <Version>0.14.0</Version>
     <UseCodebase>true</UseCodebase>
     <DeployExtension>false</DeployExtension>
     <CopyBuildOutputToOutputDirectory>true</CopyBuildOutputToOutputDirectory>
@@ -26,6 +26,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.VisualStudio.LanguageServices" Version="3.10.0" ExcludeAssets="runtime" PrivateAssets="all" />
     <PackageReference Include="Microsoft.VisualStudio.SDK" Version="16.10.31321.278" ExcludeAssets="runtime" />
     <PackageReference Include="Microsoft.VSSDK.BuildTools" Version="16.11.71" PrivateAssets="all" />
     <PackageReference Include="Microsoft.Windows.SDK.Contracts" Version="10.0.22621.755" />
@@ -77,6 +78,7 @@
     <Compile Include="..\VsMcp.Extension\McpServer\McpToolRegistry.cs" Link="McpServer\McpToolRegistry.cs" />
     <Compile Include="..\VsMcp.Extension\Services\VsServiceAccessor.cs" Link="Services\VsServiceAccessor.cs" />
     <Compile Include="..\VsMcp.Extension\Services\IBrowserConnection.cs" Link="Services\IBrowserConnection.cs" />
+    <Compile Include="..\VsMcp.Extension\Services\BrowserCommands.cs" Link="Services\BrowserCommands.cs" />
     <Compile Include="..\VsMcp.Extension\Services\CdpConnection.cs" Link="Services\CdpConnection.cs" />
     <Compile Include="..\VsMcp.Extension\Services\FirefoxRdpConnection.cs" Link="Services\FirefoxRdpConnection.cs" />
     <Compile Include="..\VsMcp.Extension\Services\FocusGuard.cs" Link="Services\FocusGuard.cs" />
@@ -112,6 +114,8 @@
     <StdioProxyPublishDir>$(ProjectDir)obj\StdioProxy\</StdioProxyPublishDir>
     <CreateVsixContainerDependsOn>IncludeNuGetAssembliesInVsix;PublishStdioProxy;$(CreateVsixContainerDependsOn)</CreateVsixContainerDependsOn>
   </PropertyGroup>
+
+  <Import Project="..\UiaWorker.targets" />
 
   <Target Name="PublishStdioProxy">
     <Exec Command="dotnet publish &quot;$(ProjectDir)..\VsMcp.StdioProxy\VsMcp.StdioProxy.csproj&quot; -c $(Configuration) -o &quot;$(StdioProxyPublishDir).&quot; --no-self-contained -v quiet" />

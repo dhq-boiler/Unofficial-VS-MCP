@@ -31,11 +31,13 @@ namespace VsMcp.Extension
         /// </summary>
         public static string SolutionState { get; private set; } = "NoSolution";
 
+        private IsolatedLivePreview _livePreview;
         private McpHttpServer _httpServer;
         private VsServiceAccessor _serviceAccessor;
         private McpToolRegistry _toolRegistry;
         private uint _solutionEventsCookie;
         private SolutionEvents _solutionEvents;
+        private EnvDTE80.DTE2 _solutionDte;
 
         public VsMcpPackage()
         {
@@ -76,28 +78,33 @@ namespace VsMcp.Extension
             _serviceAccessor = new VsServiceAccessor(this);
             _toolRegistry = new McpToolRegistry();
 
-            // Register all tools
-            RegisterTools();
-
-            // Cache tool definitions for offline StdioProxy use
-            ToolDefinitionCache.Write(_toolRegistry.GetAllDefinitions());
+            await Task.Run(() =>
+            {
+                RegisterTools();
+                ToolDefinitionCache.Write(_toolRegistry.GetAllDefinitions());
+            }, cancellationToken).ConfigureAwait(false);
 
             var router = new McpRequestRouter(_toolRegistry);
             _httpServer = new McpHttpServer(router);
-            _httpServer.Start();
-
-            DeployStdioProxy();
-            DeploySkills();
+            var debuggerDte = await _serviceAccessor.GetDteAsync();
+            if (debuggerDte != null)
+                await _serviceAccessor.RunOnUIThreadAsync(() =>
+                {
+                    _livePreview = IsolatedLivePreview.Start();
+                    DebuggerTools.StartObserving(debuggerDte);
+                });
+            await Task.Run(() =>
+            {
+                _httpServer.Start();
+                DeployStdioProxy();
+                DeploySkills();
+            }, cancellationToken).ConfigureAwait(false);
 
             // Subscribe to solution events for state tracking
             await SubscribeSolutionEventsAsync();
 
             Debug.WriteLine($"[VsMcp] Package initialized, MCP server on port {_httpServer.Port}");
 
-            // Show status bar message
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
-            var statusBar = (IVsStatusbar)await GetServiceAsync(typeof(SVsStatusbar));
-            statusBar?.SetText("vs-mcp ready");
         }
 
         private async Task SubscribeSolutionEventsAsync()
@@ -115,6 +122,7 @@ namespace VsMcp.Extension
             var dte = (EnvDTE80.DTE2)await GetServiceAsync(typeof(EnvDTE.DTE));
             if (dte != null)
             {
+                _solutionDte = dte;
                 _solutionEvents = dte.Events.SolutionEvents;
                 _solutionEvents.Opened += OnSolutionOpened;
 
@@ -133,18 +141,9 @@ namespace VsMcp.Extension
             SolutionState = "Ready";
             Debug.WriteLine("[VsMcp] Solution state: Ready");
 
-            // Update port file with solution path
-            ThreadHelper.JoinableTaskFactory.Run(async () =>
-            {
-                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-                var dte = (EnvDTE80.DTE2)await GetServiceAsync(typeof(EnvDTE.DTE));
-                var slnPath = dte?.Solution?.FullName;
-                if (!string.IsNullOrEmpty(slnPath))
-                {
-                    _httpServer?.UpdateSolutionInPortFile(slnPath);
-                    Debug.WriteLine($"[VsMcp] Port file updated with solution: {slnPath}");
-                }
-            });
+            var slnPath = _solutionDte?.Solution?.FullName;
+            if (!string.IsNullOrEmpty(slnPath))
+                _httpServer?.UpdateSolutionInPortFile(slnPath);
         }
 
         private void RegisterTools()
@@ -344,6 +343,14 @@ namespace VsMcp.Extension
                         solution?.UnadviseSolutionEvents(_solutionEventsCookie);
                     });
                 }
+                ThreadHelper.JoinableTaskFactory.Run(async () =>
+                {
+                    await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                    if (_solutionEvents != null) _solutionEvents.Opened -= OnSolutionOpened;
+                    _solutionDte = null;
+                    _livePreview?.Dispose();
+                    DebuggerTools.StopObserving();
+                });
                 WebTools.Shutdown();
                 _httpServer?.Dispose();
             }

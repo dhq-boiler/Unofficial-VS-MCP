@@ -21,7 +21,7 @@ namespace VsMcp.Extension.Tools
                     "build_solution",
                     "Build the entire solution in Visual Studio. Use this instead of running MSBuild.exe from the command line.",
                     SchemaBuilder.Empty()),
-                args => BuildSolutionAsync(accessor));
+                args => RunBuildAsync(accessor, "Build"));
 
             registry.Register(
                 new McpToolDefinition(
@@ -32,21 +32,21 @@ namespace VsMcp.Extension.Tools
                         .AddString("configuration", "Solution configuration to build (e.g. 'Debug', 'Release'). Optional — defaults to the active configuration.")
                         .AddString("platform", "Solution platform to build (e.g. 'Any CPU', 'x64'). Optional — defaults to the active platform.")
                         .Build()),
-                args => BuildProjectAsync(accessor, args));
+                args => RunBuildAsync(accessor, "Build", args));
 
             registry.Register(
                 new McpToolDefinition(
                     "clean",
                     "Clean the solution build output",
                     SchemaBuilder.Empty()),
-                args => CleanAsync(accessor));
+                args => RunBuildAsync(accessor, "Clean"));
 
             registry.Register(
                 new McpToolDefinition(
                     "rebuild",
                     "Clean and rebuild the entire solution (equivalent to clean followed by build_solution). Use this only when the user explicitly wants a forced rebuild — for a normal build, prefer build_solution (incremental, faster).",
                     SchemaBuilder.Empty()),
-                args => RebuildAsync(accessor));
+                args => RunBuildAsync(accessor, "Rebuild"));
 
             registry.Register(
                 new McpToolDefinition(
@@ -64,18 +64,6 @@ namespace VsMcp.Extension.Tools
                     "Get build-produced errors and warnings (MSBuild/compiler output) from the Visual Studio Error List. Call this right after build_solution or build_project to check the build result. For the full Error List including IntelliSense and analyzer items, use error_list_get instead.",
                     SchemaBuilder.Empty()),
                 args => GetBuildErrorsAsync(accessor));
-        }
-
-        private static void StopDebuggingIfActive(DTE2 dte)
-        {
-            try
-            {
-                if (dte.Debugger.CurrentMode != dbgDebugMode.dbgDesignMode)
-                {
-                    dte.Debugger.Stop(true);
-                }
-            }
-            catch { }
         }
 
         private static void ShowOutputWindow(DTE2 dte)
@@ -125,59 +113,92 @@ namespace VsMcp.Extension.Tools
             }
         }
 
-        private static async Task<McpToolResult> BuildSolutionAsync(VsServiceAccessor accessor)
+        private static readonly System.Threading.SemaphoreSlim BuildGate = new System.Threading.SemaphoreSlim(1, 1);
+
+        private static async Task<McpToolResult> RunBuildAsync(VsServiceAccessor accessor, string action, JObject args = null)
         {
-            var isCMakeFolder = await accessor.RunOnUIThreadAsync(() =>
+            var project = args?.Value<string>("name");
+            if (args != null && string.IsNullOrWhiteSpace(project))
+                return McpToolResult.Error("Parameter 'name' is required");
+            if (!await BuildGate.WaitAsync(0)) return McpToolResult.Error("Another MCP build is in progress.");
+            try
             {
-                var d = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-                StopDebuggingIfActive(d);
-                ShowOutputWindow(d);
-                return IsCMakeFolderMode(d);
-            });
-
-            if (isCMakeFolder)
-                return await ExecuteBuildCommandAndWaitAsync(accessor, "Build.BuildSolution", "Build");
-
-            return await accessor.RunOnUIThreadAsync(() =>
-            {
-                var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-
-                var sb = (SolutionBuild2)dte.Solution.SolutionBuild;
-
-                // Report the active configuration this build ran under so callers can verify
-                // they built what they intended (Debug vs Release) without reading the output pane.
-                string cfgName = null, cfgPlatform = null;
+                var dte = await accessor.GetDteAsync();
+                var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                BuildEvents events = null;
+                _dispBuildEvents_OnBuildDoneEventHandler done = null;
+                string config = null, platform = null;
+                bool folder = false;
                 try
                 {
-                    var ac = (SolutionConfiguration2)sb.ActiveConfiguration;
-                    cfgName = ac.Name;
-                    cfgPlatform = ac.PlatformName;
-                }
-                catch { }
+                    var error = await accessor.RunOnUIThreadAsync(() =>
+                    {
+                        if (dte.Debugger.CurrentMode != dbgDebugMode.dbgDesignMode)
+                            return "Debugging is active. End the debug session before building.";
+                        folder = IsCMakeFolderMode(dte);
+                        if (folder) return project == null ? null : "Use build_solution in CMake folder mode.";
+                        var sb = (SolutionBuild2)dte.Solution.SolutionBuild;
+                        if (sb.BuildState == vsBuildState.vsBuildStateInProgress)
+                            return "Visual Studio is already building.";
+                        var unique = project == null ? null : FindProjectUniqueName(dte.Solution.Projects, project);
+                        if (project != null && unique == null) return $"Project '{project}' not found";
+                        if (args != null && (args["configuration"] != null || args["platform"] != null))
+                        {
+                            var failure = SelectConfiguration(sb, args, out _);
+                            if (failure != null) return failure;
+                        }
+                        var active = sb.ActiveConfiguration as SolutionConfiguration2;
+                        config = active?.Name;
+                        platform = active?.PlatformName;
+                        if (project != null && string.IsNullOrEmpty(config)) return "Active configuration unavailable.";
+                        ShowOutputWindow(dte);
+                        events = dte.Events.BuildEvents;
+                        done = (scope, completedAction) =>
+                        {
+                            try { completion.TrySetResult(sb.LastBuildInfo); }
+                            catch (Exception ex) { completion.TrySetException(ex); }
+                        };
+                        // An up-to-date build can finish before the dispatch call returns.
+                        events.OnBuildDone += done;
+                        if (project != null) sb.BuildProject(config, unique, false);
+                        else if (action == "Clean") sb.Clean(false);
+                        else if (action == "Rebuild") dte.ExecuteCommand("Build.RebuildSolution");
+                        else sb.Build(false);
+                        return (string)null;
+                    });
+                    if (error != null) return McpToolResult.Error(error);
+                    if (folder)
+                        return await ExecuteBuildCommandAndWaitAsync(accessor, dte, $"Build.{action}Solution", action);
 
-                // Actively hold the current foreground for the entire duration of
-                // the build. Guards against both foreign SetForegroundWindow calls
-                // (LSFW) and VS's own in-process main-window activation, which LSFW
-                // does not block. No-op when the guard is off.
-                var vsHwnd = VsWindowHelper.TryGetMainWindowHandle(dte);
-                bool succeeded;
-                using (FocusGuard.AcquireBuildLock(vsHwnd))
-                {
-                    sb.Build(true);
-                    succeeded = sb.LastBuildInfo == 0;
+                    using (var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(55)))
+                    using (timeout.Token.Register(() => completion.TrySetCanceled()))
+                    {
+                        int failed;
+                        try { failed = await completion.Task.ConfigureAwait(false); }
+                        catch (OperationCanceledException)
+                        {
+                            return McpToolResult.Error($"{action} completion was not confirmed. VS may still be building. Check Build output before retrying.");
+                        }
+                        if (action == "Clean")
+                            return failed == 0 ? McpToolResult.Success("Solution cleaned successfully")
+                                : McpToolResult.Error($"Clean failed for {failed} project(s).");
+                        bool success = failed == 0;
+                        if (project != null)
+                            return McpToolResult.Success(new { success, project, configuration = config, platform,
+                                message = success ? $"Project '{project}' built successfully ({config}|{platform})"
+                                    : $"Project '{project}' build failed ({config}|{platform})" });
+                        return McpToolResult.Success(new { success, failedProjects = failed, configuration = config, platform,
+                            message = success ? $"{action} succeeded ({config}|{platform})"
+                                : $"{action} failed with {failed} project(s) having errors ({config}|{platform})" });
+                    }
                 }
-
-                return McpToolResult.Success(new
+                finally
                 {
-                    success = succeeded,
-                    failedProjects = sb.LastBuildInfo,
-                    configuration = cfgName,
-                    platform = cfgPlatform,
-                    message = succeeded ? $"Build succeeded ({cfgName}|{cfgPlatform})" : $"Build failed with {sb.LastBuildInfo} project(s) having errors ({cfgName}|{cfgPlatform})"
-                });
-            });
+                    if (events != null && done != null)
+                        await accessor.RunOnUIThreadAsync(() => { events.OnBuildDone -= done; });
+                }
+            }
+            finally { BuildGate.Release(); }
         }
 
         // Build/Output pane GUID — same value as the localized "Build" / "ビルド" pane
@@ -212,7 +233,8 @@ namespace VsMcp.Extension.Tools
                             continue;
                         var doc = pane.TextDocument;
                         if (doc == null) return string.Empty;
-                        var ep = doc.StartPoint.CreateEditPoint();
+                        var ep = doc.EndPoint.CreateEditPoint();
+                        ep.CharLeft(Math.Min(16384, Math.Max(0, doc.EndPoint.AbsoluteCharOffset - 1)));
                         return ep.GetText(doc.EndPoint);
                     }
                     catch { }
@@ -249,7 +271,7 @@ namespace VsMcp.Extension.Tools
         /// and parse the Build output pane for completion markers.
         /// </summary>
         private static async Task<McpToolResult> ExecuteBuildCommandAndWaitAsync(
-            VsServiceAccessor accessor, string commandName, string actionName)
+            VsServiceAccessor accessor, DTE2 dte, string commandName, string actionName)
         {
             // Inject a unique marker into the Build pane right before dispatch.
             // - If VS appends to the pane (sln mode): marker stays, new content follows it.
@@ -259,98 +281,79 @@ namespace VsMcp.Extension.Tools
             // "ninja: no work to do" produces output that matches the previous baseline.
             var marker = $"[VsMcp:{Guid.NewGuid():N}]";
 
-            IDisposable buildLock = null;
             try
             {
-                try
+                await accessor.RunOnUIThreadAsync(() =>
                 {
-                    await accessor.RunOnUIThreadAsync(() =>
-                    {
-                        var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                            .Run(() => accessor.GetDteAsync());
-                        WriteToBuildPane(dte, marker + "\n");
-                        var vsHwnd = VsWindowHelper.TryGetMainWindowHandle(dte);
-                        // Hold the lock for the entire polling loop below, not just
-                        // for the dispatch, because CMake builds run asynchronously
-                        // and VS may activate itself at any point during compilation.
-                        buildLock = FocusGuard.AcquireBuildLock(vsHwnd);
-                        dte.ExecuteCommand(commandName);
-                    });
-                }
-                catch (Exception ex)
-                {
-                    return McpToolResult.Error($"{actionName} command '{commandName}' failed to dispatch: {ex.Message}");
-                }
-
-                var deadline = DateTime.UtcNow + TimeSpan.FromMinutes(30);
-                while (true)
-                {
-                    var fullText = await accessor.RunOnUIThreadAsync(() =>
-                    {
-                        var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                            .Run(() => accessor.GetDteAsync());
-                        return ReadBuildPaneText(dte);
-                    });
-
-                    string newText;
-                    var markerIdx = fullText.LastIndexOf(marker, StringComparison.Ordinal);
-                    if (markerIdx >= 0)
-                    {
-                        // Marker still in pane — new content is everything after it
-                        newText = fullText.Substring(markerIdx + marker.Length);
-                    }
-                    else
-                    {
-                        // Marker is gone — VS cleared the pane; treat everything as new
-                        newText = fullText;
-                    }
-
-                    // Try sln-mode pattern first (richer info: per-project counts)
-                    var slnMatch = BuildDoneSlnRegex.Match(newText);
-                    if (slnMatch.Success)
-                    {
-                        int succeededCount = ParseInt(slnMatch.Groups["ok_en"].Value) + ParseInt(slnMatch.Groups["ok_jp"].Value);
-                        int failedCount = ParseInt(slnMatch.Groups["ng_en"].Value) + ParseInt(slnMatch.Groups["ng_jp"].Value);
-                        var ok = failedCount == 0;
-                        return McpToolResult.Success(new
-                        {
-                            success = ok,
-                            succeededProjects = succeededCount,
-                            failedProjects = failedCount,
-                            message = ok
-                                ? $"{actionName} succeeded ({succeededCount} succeeded, {failedCount} failed)"
-                                : $"{actionName} failed ({succeededCount} succeeded, {failedCount} failed)"
-                        });
-                    }
-
-                    // Fall back to CMake folder-mode pattern (single succeeded/failed line)
-                    var folderMatch = BuildDoneFolderRegex.Match(newText);
-                    if (folderMatch.Success)
-                    {
-                        var resultJp = folderMatch.Groups["result_jp"].Value;
-                        var resultEn = folderMatch.Groups["result_en"].Value;
-                        var ok = resultJp == "成功"
-                            || string.Equals(resultEn, "succeeded", StringComparison.OrdinalIgnoreCase);
-                        return McpToolResult.Success(new
-                        {
-                            success = ok,
-                            succeededProjects = ok ? 1 : 0,
-                            failedProjects = ok ? 0 : 1,
-                            message = ok
-                                ? $"{actionName} succeeded (CMake folder mode)"
-                                : $"{actionName} failed (CMake folder mode)"
-                        });
-                    }
-
-                    if (DateTime.UtcNow > deadline)
-                        return McpToolResult.Error($"{actionName} timed out after 30 minutes (no completion marker in Build output pane)");
-
-                    await Task.Delay(500);
-                }
+                    if (dte.Debugger.CurrentMode != dbgDebugMode.dbgDesignMode) throw new InvalidOperationException("Debugging is active.");
+                    WriteToBuildPane(dte, marker + "\n");
+                    dte.ExecuteCommand(commandName);
+                });
             }
-            finally
+            catch (Exception ex)
             {
-                buildLock?.Dispose();
+                return McpToolResult.Error($"{actionName} command '{commandName}' failed to dispatch: {ex.Message}");
+            }
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(55);
+            while (true)
+            {
+                var fullText = await accessor.RunOnUIThreadAsync(() => ReadBuildPaneText(dte));
+
+                string newText;
+                var markerIdx = fullText.LastIndexOf(marker, StringComparison.Ordinal);
+                if (markerIdx >= 0)
+                {
+                    // Marker still in pane — new content is everything after it
+                    newText = fullText.Substring(markerIdx + marker.Length);
+                }
+                else
+                {
+                    // Marker is gone — VS cleared the pane; treat everything as new
+                    newText = fullText;
+                }
+
+                // Try sln-mode pattern first (richer info: per-project counts)
+                var slnMatch = BuildDoneSlnRegex.Match(newText);
+                if (slnMatch.Success)
+                {
+                    int succeededCount = ParseInt(slnMatch.Groups["ok_en"].Value) + ParseInt(slnMatch.Groups["ok_jp"].Value);
+                    int failedCount = ParseInt(slnMatch.Groups["ng_en"].Value) + ParseInt(slnMatch.Groups["ng_jp"].Value);
+                    var ok = failedCount == 0;
+                    return McpToolResult.Success(new
+                    {
+                        success = ok,
+                        succeededProjects = succeededCount,
+                        failedProjects = failedCount,
+                        message = ok
+                            ? $"{actionName} succeeded ({succeededCount} succeeded, {failedCount} failed)"
+                            : $"{actionName} failed ({succeededCount} succeeded, {failedCount} failed)"
+                    });
+                }
+
+                // Fall back to CMake folder-mode pattern (single succeeded/failed line)
+                var folderMatch = BuildDoneFolderRegex.Match(newText);
+                if (folderMatch.Success)
+                {
+                    var resultJp = folderMatch.Groups["result_jp"].Value;
+                    var resultEn = folderMatch.Groups["result_en"].Value;
+                    var ok = resultJp == "成功"
+                        || string.Equals(resultEn, "succeeded", StringComparison.OrdinalIgnoreCase);
+                    return McpToolResult.Success(new
+                    {
+                        success = ok,
+                        succeededProjects = ok ? 1 : 0,
+                        failedProjects = ok ? 0 : 1,
+                        message = ok
+                            ? $"{actionName} succeeded (CMake folder mode)"
+                            : $"{actionName} failed (CMake folder mode)"
+                    });
+                }
+
+                if (DateTime.UtcNow > deadline)
+                    return McpToolResult.Error($"{actionName} completion not confirmed after 55 seconds. Check Build output before retrying.");
+
+                await Task.Delay(1000).ConfigureAwait(false);
             }
         }
 
@@ -359,276 +362,62 @@ namespace VsMcp.Extension.Tools
             return int.TryParse(s, out var v) ? v : 0;
         }
 
-        private static async Task<McpToolResult> BuildProjectAsync(VsServiceAccessor accessor, JObject args)
+        private static string SelectConfiguration(SolutionBuild2 sb, JObject args, out List<string> available)
         {
-            var name = args.Value<string>("name");
-            if (string.IsNullOrEmpty(name))
-                return McpToolResult.Error("Parameter 'name' is required");
-
-            var isCMakeFolder = await accessor.RunOnUIThreadAsync(() =>
-            {
-                var d = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-                return IsCMakeFolderMode(d);
-            });
-
-            if (isCMakeFolder)
-                return McpToolResult.Error("build_project is not supported in CMake folder mode (no .sln). Use build_solution to build all CMake targets, or run CMake from the terminal for a specific target.");
-
-            var configuration = args.Value<string>("configuration");
+            var name = args.Value<string>("configuration");
             var platform = args.Value<string>("platform");
-
-            return await accessor.RunOnUIThreadAsync(() =>
+            var change = !string.IsNullOrEmpty(name) || !string.IsNullOrEmpty(platform);
+            available = new List<string>();
+            if (change)
             {
-                var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-
-                StopDebuggingIfActive(dte);
-                ShowOutputWindow(dte);
-
-                var sb = (SolutionBuild2)dte.Solution.SolutionBuild;
-
-                // If a configuration/platform was requested, activate it first (same UI-thread
-                // block as the build, so the activation is reflected before BuildProject runs).
-                if (!string.IsNullOrEmpty(configuration) || !string.IsNullOrEmpty(platform))
-                {
-                    string targetName = configuration;
-                    string targetPlatform = platform;
-                    try
-                    {
-                        var ac = (SolutionConfiguration2)sb.ActiveConfiguration;
-                        targetName = configuration ?? ac.Name;
-                        targetPlatform = platform ?? ac.PlatformName;
-                    }
-                    catch { }
-
-                    var activated = false;
-                    foreach (SolutionConfiguration2 sc in sb.SolutionConfigurations)
-                    {
-                        try
-                        {
-                            if (string.Equals(sc.Name, targetName, StringComparison.OrdinalIgnoreCase) &&
-                                string.Equals(sc.PlatformName, targetPlatform, StringComparison.OrdinalIgnoreCase))
-                            {
-                                sc.Activate();
-                                activated = true;
-                                break;
-                            }
-                        }
-                        catch { }
-                    }
-
-                    if (!activated)
-                    {
-                        var avail = new List<string>();
-                        foreach (SolutionConfiguration2 sc in sb.SolutionConfigurations)
-                        {
-                            try { avail.Add($"{sc.Name}|{sc.PlatformName}"); }
-                            catch { }
-                        }
-                        return McpToolResult.Error($"Configuration '{targetName}|{targetPlatform}' not found. Available: {string.Join(", ", avail)}");
-                    }
-                }
-
-                // Read the (now current) active configuration to build with and to report back.
-                // BuildProject expects the solution configuration *name* only (e.g. "Release"),
-                // NOT a "Name|Platform" concatenation — passing the latter makes VS fail to
-                // resolve the configuration and silently fall back to Debug.
-                string builtName;
-                string builtPlatform = null;
-                try
-                {
-                    var ac = (SolutionConfiguration2)sb.ActiveConfiguration;
-                    builtName = ac.Name;
-                    builtPlatform = ac.PlatformName;
-                }
-                catch
-                {
-                    builtName = sb.ActiveConfiguration?.Name ?? "Debug";
-                }
-
-                // Find the project unique name (recursing into solution folders)
-                string uniqueName = FindProjectUniqueName(dte.Solution.Projects, name);
-
-                if (uniqueName == null)
-                    return McpToolResult.Error($"Project '{name}' not found");
-
-                var vsHwnd = VsWindowHelper.TryGetMainWindowHandle(dte);
-                bool succeeded;
-                using (FocusGuard.AcquireBuildLock(vsHwnd))
-                {
-                    sb.BuildProject(builtName, uniqueName, true);
-                    succeeded = sb.LastBuildInfo == 0;
-                }
-                return McpToolResult.Success(new
-                {
-                    success = succeeded,
-                    project = name,
-                    configuration = builtName,
-                    platform = builtPlatform,
-                    message = succeeded
-                        ? $"Project '{name}' built successfully ({builtName}|{builtPlatform})"
-                        : $"Project '{name}' build failed ({builtName}|{builtPlatform})"
-                });
-            });
-        }
-
-        private static async Task<McpToolResult> CleanAsync(VsServiceAccessor accessor)
-        {
-            var isCMakeFolder = await accessor.RunOnUIThreadAsync(() =>
+                if (sb.BuildState == vsBuildState.vsBuildStateInProgress) return "Visual Studio is already building.";
+                var current = (SolutionConfiguration2)sb.ActiveConfiguration;
+                if (string.IsNullOrEmpty(name)) name = current.Name;
+                if (string.IsNullOrEmpty(platform)) platform = current.PlatformName;
+            }
+            SolutionConfiguration2 match = null;
+            foreach (SolutionConfiguration2 candidate in sb.SolutionConfigurations)
             {
-                var d = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-                StopDebuggingIfActive(d);
-                ShowOutputWindow(d);
-                return IsCMakeFolderMode(d);
-            });
-
-            if (isCMakeFolder)
-                return await ExecuteBuildCommandAndWaitAsync(accessor, "Build.CleanSolution", "Clean");
-
-            return await accessor.RunOnUIThreadAsync(() =>
-            {
-                var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-
-                var sb = (SolutionBuild2)dte.Solution.SolutionBuild;
-                var vsHwnd = VsWindowHelper.TryGetMainWindowHandle(dte);
-                using (FocusGuard.AcquireBuildLock(vsHwnd))
-                {
-                    sb.Clean(true);
-                }
-
-                return McpToolResult.Success("Solution cleaned successfully");
-            });
-        }
-
-        private static async Task<McpToolResult> RebuildAsync(VsServiceAccessor accessor)
-        {
-            var isCMakeFolder = await accessor.RunOnUIThreadAsync(() =>
-            {
-                var d = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-                StopDebuggingIfActive(d);
-                ShowOutputWindow(d);
-                return IsCMakeFolderMode(d);
-            });
-
-            if (isCMakeFolder)
-                return await ExecuteBuildCommandAndWaitAsync(accessor, "Build.RebuildSolution", "Rebuild");
-
-            return await accessor.RunOnUIThreadAsync(() =>
-            {
-                var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-
-                var sb = (SolutionBuild2)dte.Solution.SolutionBuild;
-
-                // Report the active configuration this rebuild ran under (see build_solution).
-                string cfgName = null, cfgPlatform = null;
-                try
-                {
-                    var ac = (SolutionConfiguration2)sb.ActiveConfiguration;
-                    cfgName = ac.Name;
-                    cfgPlatform = ac.PlatformName;
-                }
-                catch { }
-
-                var vsHwnd = VsWindowHelper.TryGetMainWindowHandle(dte);
-                bool succeeded;
-                using (FocusGuard.AcquireBuildLock(vsHwnd))
-                {
-                    sb.Build(true);
-                    succeeded = sb.LastBuildInfo == 0;
-                }
-                return McpToolResult.Success(new
-                {
-                    success = succeeded,
-                    failedProjects = sb.LastBuildInfo,
-                    configuration = cfgName,
-                    platform = cfgPlatform,
-                    message = succeeded ? $"Rebuild succeeded ({cfgName}|{cfgPlatform})" : $"Rebuild failed with {sb.LastBuildInfo} project(s) having errors ({cfgName}|{cfgPlatform})"
-                });
-            });
+                var candidateName = candidate.Name;
+                var candidatePlatform = candidate.PlatformName;
+                available.Add($"{candidateName}|{candidatePlatform}");
+                if (string.Equals(candidateName, name, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(candidatePlatform, platform, StringComparison.OrdinalIgnoreCase))
+                    match = candidate;
+            }
+            if (!change) return null;
+            if (match == null)
+                return $"Configuration '{name}|{platform}' not found. Available: {string.Join(", ", available)}";
+            try { match.Activate(); }
+            catch (Exception ex) { return $"Could not activate '{name}|{platform}': {ex.Message}"; }
+            return null;
         }
 
         private static async Task<McpToolResult> BuildConfigurationAsync(VsServiceAccessor accessor, JObject args)
         {
-            var configuration = args.Value<string>("configuration");
-            var platform = args.Value<string>("platform");
-
+            var dte = await accessor.GetDteAsync();
             return await accessor.RunOnUIThreadAsync(() =>
             {
-                var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-
                 var sb = (SolutionBuild2)dte.Solution.SolutionBuild;
-
-                // List available configurations
-                var configs = new List<string>();
-                foreach (SolutionConfiguration2 sc in sb.SolutionConfigurations)
-                {
-                    try { configs.Add($"{sc.Name}|{sc.PlatformName}"); }
-                    catch { }
-                }
-
-                var activeConfig = sb.ActiveConfiguration;
-                string activeName = null;
-                string activePlatform = null;
-                try
-                {
-                    var ac = (SolutionConfiguration2)activeConfig;
-                    activeName = ac.Name;
-                    activePlatform = ac.PlatformName;
-                }
-                catch { }
-
-                // If no parameters, just return current state
-                if (string.IsNullOrEmpty(configuration) && string.IsNullOrEmpty(platform))
-                {
-                    return McpToolResult.Success(new
-                    {
-                        activeConfiguration = activeName,
-                        activePlatform,
-                        available = configs
-                    });
-                }
-
-                // Set the requested configuration
-                var targetConfig = configuration ?? activeName;
-                var targetPlatform = platform ?? activePlatform;
-
-                foreach (SolutionConfiguration2 sc in sb.SolutionConfigurations)
-                {
-                    try
-                    {
-                        if (string.Equals(sc.Name, targetConfig, StringComparison.OrdinalIgnoreCase) &&
-                            string.Equals(sc.PlatformName, targetPlatform, StringComparison.OrdinalIgnoreCase))
-                        {
-                            sc.Activate();
-                            return McpToolResult.Success(new
-                            {
-                                message = $"Switched to {sc.Name}|{sc.PlatformName}",
-                                activeConfiguration = sc.Name,
-                                activePlatform = sc.PlatformName,
-                                available = configs
-                            });
-                        }
-                    }
-                    catch { }
-                }
-
-                return McpToolResult.Error($"Configuration '{targetConfig}|{targetPlatform}' not found. Available: {string.Join(", ", configs)}");
+                bool change = !string.IsNullOrEmpty((string)args["configuration"]) || !string.IsNullOrEmpty((string)args["platform"]);
+                if (change && dte.Debugger.CurrentMode != dbgDebugMode.dbgDesignMode)
+                    return McpToolResult.Error("Cannot change configuration while debugging.");
+                var error = SelectConfiguration(sb, args, out var available);
+                if (error != null) return McpToolResult.Error(error);
+                var active = (SolutionConfiguration2)sb.ActiveConfiguration;
+                var activeConfiguration = active.Name;
+                var activePlatform = active.PlatformName;
+                if (!change) return McpToolResult.Success(new { activeConfiguration, activePlatform, available });
+                return McpToolResult.Success(new { activeConfiguration, activePlatform, available,
+                    message = $"Switched to {activeConfiguration}|{activePlatform}" });
             });
         }
 
         private static async Task<McpToolResult> GetBuildErrorsAsync(VsServiceAccessor accessor)
         {
+            var dte = await accessor.GetDteAsync();
             return await accessor.RunOnUIThreadAsync(() =>
             {
-                var dte = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory
-                    .Run(() => accessor.GetDteAsync());
-
                 var errors = new List<object>();
                 var errorList = dte.ToolWindows.ErrorList;
                 var errorItems = errorList.ErrorItems;

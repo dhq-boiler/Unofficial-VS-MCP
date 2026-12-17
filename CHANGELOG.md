@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.14.0] - 2026-12-18
+
+### Added
+- Wait for debugger events, capture exception details, and filter output with surrounding lines.
+- Detect unresponsive desktop apps and inspect watchdog incidents without interrupting the debugger. Try the DebuggerEvents and DebugWatchdog samples.
+- Observe and operate a pinned debuggee with the Computer Use tools. Interactive input requires one-time approval in Visual Studio.
+
+### Changed
+- Targeted clicks and text replacement reuse a dedicated UI Automation worker with automatic focus disabled. Select a unique control. After an uncertain result, inspect the app before trying again.
+- Physical input through the legacy UI tools now requires explicit opt-in. Remove any requests for `blockInput: true`.
+- VS-MCP hides XAML Live Preview when running the experimental profile on its isolated desktop. The normal desktop and XAML Hot Reload settings are unaffected.
+- File edits check for unsaved buffers and conflicting changes. Debugger, build, search and browser operations include additional background-operation safeguards.
+
 ## [0.13.4] - 2026-10-22
 
 ### Fixed

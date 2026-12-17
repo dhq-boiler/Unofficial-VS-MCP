@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using EnvDTE;
 using EnvDTE90a;
 
@@ -43,119 +42,48 @@ namespace VsMcp.Extension.Tools
             return false;
         }
 
-        /// <summary>
-        /// Attempts to navigate to a managed stack frame in the current thread.
-        /// Returns true if a managed frame was found and set as current.
-        /// </summary>
-        public static bool TryNavigateToManagedFrame(Debugger debugger)
+        public static StackFrame FindFrameWithLocals(Debugger debugger, out int threadId)
+        {
+            var current = debugger.CurrentThread;
+            threadId = current?.ID ?? 0;
+            var selected = debugger.CurrentStackFrame;
+            if (HasLocals(selected)) return selected;
+            if (current != null)
+            {
+                foreach (StackFrame frame in current.StackFrames)
+                    if (IsManagedFrame(frame) && HasLocals(frame)) return frame;
+            }
+            foreach (Thread thread in debugger.CurrentProgram.Threads)
+            {
+                if (thread.ID == threadId) continue;
+                try
+                {
+                    foreach (StackFrame frame in thread.StackFrames)
+                    {
+                        if (!IsManagedFrame(frame) || !HasLocals(frame)) continue;
+                        threadId = thread.ID;
+                        return frame;
+                    }
+                }
+                catch (System.Runtime.InteropServices.COMException) { }
+            }
+            return selected;
+        }
+
+        private static bool HasLocals(StackFrame frame)
+        {
+            try { return frame?.Locals?.Count > 0; }
+            catch (System.Runtime.InteropServices.COMException) { return false; }
+        }
+
+        public static Expression TryEvaluateExpression(Debugger debugger, string expression, bool useAutoExpandRules = false, int timeout = 3000)
         {
             try
             {
-                var thread = debugger.CurrentThread;
-                if (thread == null) return false;
-
-                foreach (StackFrame frame in thread.StackFrames)
-                {
-                    try
-                    {
-                        if (IsManagedFrame(frame))
-                        {
-                            debugger.CurrentStackFrame = frame;
-                            return true;
-                        }
-                    }
-                    catch { }
-                }
-
-                foreach (Thread t in debugger.CurrentProgram.Threads)
-                {
-                    try
-                    {
-                        if (t.ID == thread.ID) continue;
-                        foreach (StackFrame frame in t.StackFrames)
-                        {
-                            try
-                            {
-                                if (IsManagedFrame(frame))
-                                {
-                                    debugger.CurrentThread = t;
-                                    debugger.CurrentStackFrame = frame;
-                                    return true;
-                                }
-                            }
-                            catch { }
-                        }
-                    }
-                    catch { }
-                }
+                var result = debugger.GetExpression(expression, useAutoExpandRules, timeout);
+                return result?.IsValidValue == true ? result : null;
             }
-            catch { }
-            return false;
-        }
-
-        /// <summary>
-        /// Tries to evaluate an expression, searching across frames and threads for one that works.
-        /// Returns the Expression result or null if evaluation failed everywhere.
-        /// </summary>
-        public static Expression TryEvaluateExpression(Debugger debugger, string expression)
-        {
-            return TryEvaluateExpression(debugger, expression, false, 3000);
-        }
-
-        public static Expression TryEvaluateExpression(Debugger debugger, string expression, bool allowSideEffects, int timeout)
-        {
-            try
-            {
-                var result = debugger.GetExpression(expression, allowSideEffects, timeout);
-                if (result.IsValidValue) return result;
-            }
-            catch { }
-
-            var candidates = new List<KeyValuePair<Thread, StackFrame>>();
-            var fallbacks = new List<KeyValuePair<Thread, StackFrame>>();
-
-            foreach (Thread t in debugger.CurrentProgram.Threads)
-            {
-                try
-                {
-                    foreach (StackFrame frame in t.StackFrames)
-                    {
-                        try
-                        {
-                            if (!IsManagedFrame(frame)) continue;
-
-                            var module = frame.Module ?? "";
-                            bool isUserCode = !string.IsNullOrEmpty(module) &&
-                                !module.Contains("\\dotnet\\") &&
-                                !module.Contains("\\Windows\\") &&
-                                !module.Contains("\\Microsoft.NET\\");
-
-                            if (isUserCode)
-                                candidates.Add(new KeyValuePair<Thread, StackFrame>(t, frame));
-                            else
-                                fallbacks.Add(new KeyValuePair<Thread, StackFrame>(t, frame));
-                        }
-                        catch { }
-                    }
-                }
-                catch { }
-            }
-
-            candidates.AddRange(fallbacks);
-
-            foreach (var candidate in candidates)
-            {
-                try
-                {
-                    debugger.CurrentThread = candidate.Key;
-                    debugger.CurrentStackFrame = candidate.Value;
-                    var result = debugger.GetExpression(expression, allowSideEffects, timeout);
-                    if (result.IsValidValue) return result;
-                }
-                catch { }
-            }
-
-            return null;
+            catch (System.Runtime.InteropServices.COMException) { return null; }
         }
 
         public static string TryGetFrameFileName(StackFrame frame)

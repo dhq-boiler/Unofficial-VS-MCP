@@ -26,12 +26,14 @@ jobs:
       - name: Restore packages
         run: dotnet restore Unoffcial-VS-MCP.sln
 
-      - name: Run file search regression checks
+      - name: Run regression checks
         run: |
-          dotnet run --project tests/SearchFileEnumerator.Tests --framework net8.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet run --project tests/SearchFileEnumerator.Tests --framework net48
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($suite in Get-ChildItem tests -Directory -Filter '*.Tests') {
+            foreach ($tfm in 'net8.0', 'net48') {
+              dotnet run --project $suite.FullName -c Release --framework $tfm
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
 
       - name: Build VS2022/2026 Extension (Release)
         run: msbuild src\VsMcp.Extension\VsMcp.Extension.csproj /p:Configuration=Release /p:DeployExtension=false /verbosity:minimal
@@ -39,22 +41,22 @@ jobs:
       - name: Build VS2019 Extension (Release)
         run: msbuild src\VsMcp.Extension.VS2019\VsMcp.Extension.VS2019.csproj /p:Configuration=Release /p:DeployExtension=false /verbosity:minimal
 
+      - name: Verify VSIX versions and background worker
+        run: ./scripts/Test-ReleasePackages.ps1 -Tag $env:GITHUB_REF_NAME
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          # Delete existing release and tag if present (overwrite)
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release delete $tag --yes --cleanup-tag
-          }
-          gh release create $tag `
+          $heading = '## [' + $env:GITHUB_REF_NAME.Substring(1) + ']'
+          $notes = (Get-Content CHANGELOG.md -Raw) -split '(?m)^## ' |
+            Where-Object { ('## ' + $_).StartsWith($heading) } | Select-Object -First 1
+          if (!$notes) { throw "Missing changelog entry for $env:GITHUB_REF_NAME" }
+          ($notes -split "`n", 2)[1].Trim() | Set-Content release-notes.md
+          gh release create $env:GITHUB_REF_NAME `
             "src\VsMcp.Extension\VsMcp.Extension.vsix#VS MCP Server (VS 2022/2026)" `
             "src\VsMcp.Extension.VS2019\VsMcp.Extension.VS2019.vsix#VS MCP Server (VS 2019)" `
-            --title $tag `
-            --target ${{ github.sha }} `
-            --generate-notes
+            --title $env:GITHUB_REF_NAME --verify-tag --notes-file release-notes.md
 
       - name: Publish VS2022/2026 Extension to Marketplace
         continue-on-error: true

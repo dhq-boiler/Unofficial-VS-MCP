@@ -22,8 +22,7 @@ namespace VsMcp.Extension.Services
         private ClientWebSocket _ws;
         private CancellationTokenSource _cts;
         private int _nextId;
-        private readonly ConcurrentDictionary<int, TaskCompletionSource<JObject>> _pending
-            = new ConcurrentDictionary<int, TaskCompletionSource<JObject>>();
+        private BrowserCommands<int> _commands;
 
         private readonly CircularBuffer<ConsoleMessage> _consoleMessages = new CircularBuffer<ConsoleMessage>(200);
         private readonly CircularBuffer<NetworkEntry> _networkEntries = new CircularBuffer<NetworkEntry>(200);
@@ -33,7 +32,7 @@ namespace VsMcp.Extension.Services
         private bool _consoleEnabled;
         private bool _networkEnabled;
 
-        public bool IsConnected => _ws != null && _ws.State == WebSocketState.Open;
+        public bool IsConnected => _commands?.IsClosed == false && _ws?.State == WebSocketState.Open;
         public string BrowserUrl { get; private set; }
         public BrowserType BrowserType { get; private set; } = BrowserType.Unknown;
         public int ConsoleMessageCount => _consoleMessages.Count;
@@ -88,7 +87,12 @@ namespace VsMcp.Extension.Services
             }
 
             // Start receive loop
-            _ = Task.Run(() => ReceiveLoopAsync());
+            var socket = _ws;
+            var commands = new BrowserCommands<int>(
+                (bytes, token) => socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token),
+                socket.Dispose, CommandTimeout, abortOnTimeout: false);
+            _commands = commands;
+            _ = ReceiveLoopAsync(socket, commands, _cts.Token);
 
             Debug.WriteLine($"[VsMcp.Web] Connected to {wsUrl} ({BrowserType})");
         }
@@ -106,10 +110,12 @@ namespace VsMcp.Extension.Services
             try
             {
                 if (_ws.State == WebSocketState.Open)
-                    await _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None);
+                    using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+                        await _ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closing", timeout.Token).ConfigureAwait(false);
             }
             catch { }
 
+            _commands?.Close();
             _cts?.Cancel();
             _ws?.Dispose();
             _ws = null;
@@ -117,12 +123,6 @@ namespace VsMcp.Extension.Services
             BrowserUrl = null;
             BrowserType = BrowserType.Unknown;
 
-            // Fail all pending commands
-            foreach (var kvp in _pending)
-            {
-                kvp.Value.TrySetException(new Exception("Connection closed"));
-            }
-            _pending.Clear();
         }
 
         /// <summary>
@@ -142,28 +142,8 @@ namespace VsMcp.Extension.Services
             if (parameters != null)
                 msg["params"] = parameters;
 
-            var tcs = new TaskCompletionSource<JObject>();
-            _pending[id] = tcs;
-
-            var json = msg.ToString(Formatting.None);
-            var bytes = Encoding.UTF8.GetBytes(json);
-
-            try
-            {
-                await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, _cts.Token);
-            }
-            catch (Exception ex)
-            {
-                _pending.TryRemove(id, out _);
-                throw new Exception("Browser connection lost. Use web_connect to reconnect.", ex);
-            }
-
-            // Wait with timeout
-            using (var timeoutCts = new CancellationTokenSource(CommandTimeout))
-            using (timeoutCts.Token.Register(() => tcs.TrySetException(new TimeoutException("CDP command timed out after 30 seconds."))))
-            {
-                return await tcs.Task;
-            }
+            var bytes = Encoding.UTF8.GetBytes(msg.ToString(Formatting.None));
+            return await _commands.SendAsync(id, bytes).ConfigureAwait(false);
         }
 
         #region Console
@@ -482,21 +462,21 @@ namespace VsMcp.Extension.Services
             return qResult.Value<int>("nodeId");
         }
 
-        private async Task ReceiveLoopAsync()
+        private async Task ReceiveLoopAsync(ClientWebSocket socket, BrowserCommands<int> commands, CancellationToken token)
         {
             var buffer = new byte[65536];
             var sb = new StringBuilder();
 
             try
             {
-                while (_ws != null && _ws.State == WebSocketState.Open && !_cts.Token.IsCancellationRequested)
+                while (socket.State == WebSocketState.Open && !token.IsCancellationRequested)
                 {
                     sb.Clear();
                     WebSocketReceiveResult result;
 
                     do
                     {
-                        result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token);
+                        result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), token).ConfigureAwait(false);
                         if (result.MessageType == WebSocketMessageType.Close)
                             return;
                         sb.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
@@ -518,19 +498,14 @@ namespace VsMcp.Extension.Services
                     if (msg["id"] != null)
                     {
                         int id = msg.Value<int>("id");
-                        if (_pending.TryRemove(id, out var tcs))
+                        if (msg["error"] != null)
                         {
-                            if (msg["error"] != null)
-                            {
-                                var errMsg = msg["error"].Value<string>("message") ?? "Unknown CDP error";
-                                var errCode = msg["error"].Value<int>("code");
-                                tcs.TrySetException(new CdpException(errMsg, errCode));
-                            }
-                            else
-                            {
-                                tcs.TrySetResult(msg["result"] as JObject ?? new JObject());
-                            }
+                            var errMsg = msg["error"].Value<string>("message") ?? "Unknown CDP error";
+                            var errCode = msg["error"].Value<int>("code");
+                            commands.Receive(id, null, new CdpException(errMsg, errCode));
                         }
+                        else
+                            commands.Receive(id, msg["result"] as JObject ?? new JObject());
                     }
                     // Event
                     else if (msg["method"] != null)
@@ -547,6 +522,7 @@ namespace VsMcp.Extension.Services
             {
                 Debug.WriteLine($"[VsMcp.Web] ReceiveLoop error: {ex.Message}");
             }
+            finally { commands.Close(); }
         }
 
         private void HandleEvent(string method, JObject parms)
@@ -639,6 +615,7 @@ namespace VsMcp.Extension.Services
 
         public void Dispose()
         {
+            _commands?.Close();
             _cts?.Cancel();
             try { _ws?.Dispose(); } catch { }
             _ws = null;
