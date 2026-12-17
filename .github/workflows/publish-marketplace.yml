@@ -1,6 +1,7 @@
 name: Publish to VS Marketplace
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -10,6 +11,7 @@ permissions:
 
 jobs:
   publish:
+    if: github.event_name == 'push'
     runs-on: windows-latest
 
     steps:
@@ -58,8 +60,52 @@ jobs:
             "src\VsMcp.Extension.VS2019\VsMcp.Extension.VS2019.vsix#VS MCP Server (VS 2019)" `
             --title $env:GITHUB_REF_NAME --verify-tag --notes-file release-notes.md
 
+  marketplace:
+    needs: publish
+    if: >-
+      ${{ !cancelled() && (needs.publish.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = gh release view --repo $env:GITHUB_REPOSITORY --json tagName --jq .tagName
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid release tag' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify published release assets
+        id: verify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          $assets = (gh release view $env:RELEASE_TAG --json assets | ConvertFrom-Json).assets
+          foreach ($project in 'VsMcp.Extension', 'VsMcp.Extension.VS2019') {
+            $name = "$project.vsix"
+            gh release download $env:RELEASE_TAG --pattern $name --dir "src/$project"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $hash = (Get-FileHash "src/$project/$name" -Algorithm SHA256).Hash
+            if ("sha256:$hash" -ne ($assets | Where-Object name -eq $name).digest) {
+              throw "Digest mismatch for $name"
+            }
+          }
+          ./scripts/Test-ReleasePackages.ps1 -Tag $env:RELEASE_TAG
+
       - name: Publish VS2022/2026 Extension to Marketplace
-        continue-on-error: true
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         uses: cezarypiatek/VsixPublisherAction@1.1
         with:
           extension-file: src\VsMcp.Extension\VsMcp.Extension.vsix
@@ -67,7 +113,7 @@ jobs:
           personal-access-code: ${{ secrets.VS_MARKETPLACE_PAT }}
 
       - name: Publish VS2019 Extension to Marketplace
-        continue-on-error: true
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         uses: cezarypiatek/VsixPublisherAction@1.1
         with:
           extension-file: src\VsMcp.Extension.VS2019\VsMcp.Extension.VS2019.vsix
