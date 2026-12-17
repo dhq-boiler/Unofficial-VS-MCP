@@ -65,7 +65,7 @@ jobs:
     if: >-
       ${{ !cancelled() && (needs.publish.result == 'success' ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
-    runs-on: windows-latest
+    runs-on: windows-2022
     permissions:
       contents: read
     steps:
@@ -126,7 +126,7 @@ jobs:
           MARKETPLACE_PAT: ${{ secrets.VS_MARKETPLACE_PAT }}
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $publisher = & $vswhere -latest -products * -find 'VSSDK\VisualStudioIntegration\Tools\Bin\VsixPublisher.exe' | Select-Object -First 1
+          $publisher = & $vswhere -version '[17.0,18.0)' -latest -products * -find 'VSSDK\VisualStudioIntegration\Tools\Bin\VsixPublisher.exe' | Select-Object -First 1
           if (!$publisher) { throw 'VSIX Publisher not installed' }
           $failed = @()
           foreach ($project in 'VsMcp.Extension', 'VsMcp.Extension.VS2019') {
