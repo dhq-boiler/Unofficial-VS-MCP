@@ -124,14 +124,35 @@ jobs:
       - name: Publish verified VSIX packages to Marketplace
         env:
           MARKETPLACE_PAT: ${{ secrets.VS_MARKETPLACE_PAT }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
+          function Test-PublishedVersion($project) {
+            $manifest = Get-Content "src/$project/publishManifest.json" -Raw | ConvertFrom-Json
+            $id = "$($manifest.publisher).$($manifest.identity.internalName)"
+            $query = @{ filters = @(@{ criteria = @(@{ filterType = 7; value = $id }); pageNumber = 1; pageSize = 1 }); flags = 1 }
+            $gallery = Invoke-RestMethod 'https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery' -Method Post -Headers @{ Accept = 'application/json;api-version=7.1-preview.1' } -ContentType application/json -Body ($query | ConvertTo-Json -Depth 8)
+            $extension = $gallery.results[0].extensions[0]
+            if ("$($extension.publisher.publisherName).$($extension.extensionName)" -ne $id) { throw "Unexpected Marketplace identity for $id" }
+            $version = $extension.versions[0].version
+            Write-Host "$id public version $version"
+            if ([version]$version -gt [version]$env:RELEASE_TAG.Substring(1)) { throw "Newer release already published for $id" }
+            return "v$version" -eq $env:RELEASE_TAG
+          }
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $publisher = & $vswhere -version '[17.0,18.0)' -latest -products * -find 'VSSDK\VisualStudioIntegration\Tools\Bin\VsixPublisher.exe' | Select-Object -First 1
           if (!$publisher) { throw 'VSIX Publisher not installed' }
           $failed = @()
           foreach ($project in 'VsMcp.Extension', 'VsMcp.Extension.VS2019') {
+            if (Test-PublishedVersion $project) { continue }
             Write-Host "Publishing $project"
             & $publisher publish -payload "src\$project\$project.vsix" -publishManifest "src\$project\publishManifest.json" -personalAccessToken $env:MARKETPLACE_PAT.Trim()
-            if ($LASTEXITCODE -ne 0) { $failed += $project }
+            $code = $LASTEXITCODE
+            for ($i = 0; $i -lt 6; $i++) {
+              if (Test-PublishedVersion $project) { break }
+              Start-Sleep -Seconds 5
+            }
+            if ($i -eq 6) { $failed += $project }
+            elseif ($code -ne 0) { Write-Warning "Publisher exited with $code but Marketplace confirms $project $env:RELEASE_TAG" }
           }
           if ($failed) { throw "Publication failed for $failed" }
+          exit 0
