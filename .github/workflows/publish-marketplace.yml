@@ -104,8 +104,25 @@ jobs:
           }
           ./scripts/Test-ReleasePackages.ps1 -Tag $env:RELEASE_TAG
 
+      - name: Check Marketplace authentication
+        id: auth
+        env:
+          MARKETPLACE_PAT: ${{ secrets.VS_MARKETPLACE_PAT }}
+        run: |
+          $pat = $env:MARKETPLACE_PAT.Trim()
+          if ($pat -notmatch '^[a-zA-Z0-9]{52}$|^[a-zA-Z0-9]{84}$') { throw 'Invalid PAT format' }
+          $client = [Net.Http.HttpClient]::new([Net.Http.HttpClientHandler]@{ AllowAutoRedirect = $false })
+          try {
+            $basic = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$pat"))
+            $client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Basic', $basic)
+            $client.DefaultRequestHeaders.Add('X-TFS-FedAuthRedirect', 'Suppress')
+            $response = $client.GetAsync('https://marketplace.visualstudio.com/_apis/gallery/publishers/dhq-boiler?api-version=7.1-preview.1').GetAwaiter().GetResult()
+            Write-Host "Marketplace publisher lookup HTTP $([int]$response.StatusCode)"
+            if ([int]$response.StatusCode -in 401, 403) { throw 'Marketplace rejected the credential before VSIX upload' }
+          } finally { $client.Dispose() }
+
       - name: Publish VS2022/2026 Extension to Marketplace
-        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.auth.outcome == 'success' }}
         uses: cezarypiatek/VsixPublisherAction@1.1
         with:
           extension-file: src\VsMcp.Extension\VsMcp.Extension.vsix
@@ -113,7 +130,7 @@ jobs:
           personal-access-code: ${{ secrets.VS_MARKETPLACE_PAT }}
 
       - name: Publish VS2019 Extension to Marketplace
-        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.auth.outcome == 'success' }}
         uses: cezarypiatek/VsixPublisherAction@1.1
         with:
           extension-file: src\VsMcp.Extension.VS2019\VsMcp.Extension.VS2019.vsix
