@@ -118,21 +118,20 @@ jobs:
             $client.DefaultRequestHeaders.Add('X-TFS-FedAuthRedirect', 'Suppress')
             $response = $client.GetAsync('https://marketplace.visualstudio.com/_apis/gallery/publishers/dhq-boiler?api-version=7.1-preview.1').GetAwaiter().GetResult()
             Write-Host "Marketplace publisher lookup HTTP $([int]$response.StatusCode)"
-            if ([int]$response.StatusCode -in 401, 403) { throw 'Marketplace rejected the credential before VSIX upload' }
+            if (!$response.IsSuccessStatusCode) { throw 'Marketplace rejected the credential before VSIX upload' }
           } finally { $client.Dispose() }
 
-      - name: Publish VS2022/2026 Extension to Marketplace
-        if: ${{ !cancelled() && steps.auth.outcome == 'success' }}
-        uses: cezarypiatek/VsixPublisherAction@1.1
-        with:
-          extension-file: src\VsMcp.Extension\VsMcp.Extension.vsix
-          publish-manifest-file: src\VsMcp.Extension\publishManifest.json
-          personal-access-code: ${{ secrets.VS_MARKETPLACE_PAT }}
-
-      - name: Publish VS2019 Extension to Marketplace
-        if: ${{ !cancelled() && steps.auth.outcome == 'success' }}
-        uses: cezarypiatek/VsixPublisherAction@1.1
-        with:
-          extension-file: src\VsMcp.Extension.VS2019\VsMcp.Extension.VS2019.vsix
-          publish-manifest-file: src\VsMcp.Extension.VS2019\publishManifest.json
-          personal-access-code: ${{ secrets.VS_MARKETPLACE_PAT }}
+      - name: Publish verified VSIX packages to Marketplace
+        env:
+          MARKETPLACE_PAT: ${{ secrets.VS_MARKETPLACE_PAT }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $publisher = & $vswhere -latest -products * -find 'VSSDK\VisualStudioIntegration\Tools\Bin\VsixPublisher.exe' | Select-Object -First 1
+          if (!$publisher) { throw 'VSIX Publisher not installed' }
+          $failed = @()
+          foreach ($project in 'VsMcp.Extension', 'VsMcp.Extension.VS2019') {
+            Write-Host "Publishing $project"
+            & $publisher publish -payload "src\$project\$project.vsix" -publishManifest "src\$project\publishManifest.json" -personalAccessToken $env:MARKETPLACE_PAT.Trim()
+            if ($LASTEXITCODE -ne 0) { $failed += $project }
+          }
+          if ($failed) { throw "Publication failed for $failed" }
